@@ -1,0 +1,12 @@
+# local environment / IDE
+.venv/
+.idea/
+__pycache__/
+*.pyc
+
+# build caches and run outputs
+.build/
+score.json
+models/
+kaggle_runner/build/
+kaggle_runner/out/
