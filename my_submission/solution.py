@@ -114,77 +114,148 @@ def conv1d_decode(x, conv_state, weight):
 #   gc = cumsum(g), decay[i,j] = exp(gc_i - gc_j) (j <= i), A = strict_lower((beta k) k^T * decay)
 #   Tinv = (I + A)^-1,  w = Tinv (beta k e^gc),  u = Tinv (beta v),  attn = (q k^T) * decay
 #   vn = u - w S;  o = (q e^gc) S + attn vn;  S = e^gc_last S + (k e^(gc_last - gc))^T vn
-# Kernel 1 (prep, one program per chunk, all in parallel): everything that does NOT depend on S:
-#   Tinv, w, u, qd = q e^gc, kd = k e^(gc_last - gc), attn, cd = e^gc_last  -> written to scratch.
-# Kernel 2 (scan, one program per (sequence, head, BV value columns)): walks the chunks in order and only does
+# Three kernels (v3). Each chunk of BT=32 tokens is handled as two halves of HB=16 rows ("blocks").
+# Kernel 1 (inv, one program per chunk, all in parallel): row stats (q/k norms, beta, gc), attn, and
+#   Tinv = (I + A)^-1 by BLOCKED inversion: the two 16x16 diagonal blocks by forward substitution (15 steps, both
+#   at once), the off-diagonal block with two small matmuls:  T21 = -T22 @ A21 @ T11.
+#   It only keeps small 16x16 tiles alive (no register spills, short sequential loop).
+# Kernel 2 (prep, one program per chunk and BD columns, no loop): w, u, qd, kd from Tinv and the row stats.
+# Kernel 3 (scan, one program per (sequence, head, BV value columns)): walks the chunks in order and only does
 #   the 4 matmuls that need S. S stays in fp32 registers; the matmul inputs are fp16 (tensor cores).
 
 @triton.jit
-def _gdn_chunk_load(qkv_ptr, a_ptr, b_ptr, seq, h, c, T, neg_A, dtb, scale,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
-    """Loads one chunk of q, k (normalized, fp32) and computes beta, gc for it. Padded rows (t >= T) get
-    q = k = 0, g = 0, beta = 0, exactly like the reference's zero padding."""
-    rr = tl.arange(0, BT)
+def _gdn_half(qkv_ptr, a_ptr, b_ptr, seq, h, t0, T, neg_A, dtb, scale,
+              H: tl.constexpr, D: tl.constexpr, HB: tl.constexpr):
+    """HB rows starting at token t0: normalized q (scaled), k as fp16, their row scales, g and beta.
+    Padded rows (t >= T) get q = k = 0, g = 0, beta = 0, exactly like the reference's zero padding."""
+    rr = tl.arange(0, HB)
     kk = tl.arange(0, D)
-    t = c * BT + rr
+    t = t0 + rr
     tm = t < T
     rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D)
     q = tl.load(rowp + h * D + kk[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
     k = tl.load(rowp + H * D + h * D + kk[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
-    q = q * (tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6) * scale)[:, None]
-    k = k * tl.rsqrt(tl.sum(k * k, axis=1) + 1e-6)[:, None]
+    rq = tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6) * scale          # [HB] l2norm(q) / sqrt(D) as a row scale
+    rk = tl.rsqrt(tl.sum(k * k, axis=1) + 1e-6)                  # [HB]
+    q16 = (q * rq[:, None]).to(tl.float16)                       # |q|, |k| <= 1 after l2norm: safe in fp16
+    k16 = (k * rk[:, None]).to(tl.float16)
     ab = (seq * T + t) * H + h
     x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + dtb
     g = tl.where(tm, neg_A * tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x))), 0.0)
     beta = tl.where(tm, tl.sigmoid(tl.load(b_ptr + ab, mask=tm, other=0.0).to(tl.float32)), 0.0)
-    gc = tl.cumsum(g, axis=0)
-    return q, k, beta, gc, t, tm
+    return q16, k16, rq, rk, g, beta
 
 
 @triton.jit
-def gdn_prefill_prep_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
-                            w_ptr, u_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, T, n_chunks, scale,
-                            H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
+def _fwd_subst(A, rr, HB: tl.constexpr):
+    """(I + A)^-1 for a strictly lower-triangular HBxHB tile A: row i = e_i - sum_{j<i} A[i,j] * row j."""
+    Tm = tl.where(rr[:, None] == rr[None, :], 1.0, 0.0)
+    for i in range(1, HB):
+        a_i = tl.sum(tl.where(rr[:, None] == i, A, 0.0), axis=0)       # row i of A, indexed by j
+        new = tl.sum(a_i[:, None] * Tm, axis=0)                        # sum_j A[i,j] * Tm[j, :]
+        Tm = tl.where(rr[:, None] == i, Tm - new[None, :], Tm)
+    return Tm
+
+
+@triton.autotune(configs=[triton.Config({}, num_warps=w, num_stages=1) for w in (1, 2, 4)], key=["B", "T"])
+@triton.jit
+def gdn_prefill_inv_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
+                           tinv_ptr, attn_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr, cd_ptr,
+                           B, T, n_chunks, scale,
+                           H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, HB: tl.constexpr):
     c = tl.program_id(0)
     bh = tl.program_id(1)
     seq = bh // H
     h = bh % H
     neg_A = -tl.exp(tl.load(alog_ptr + h))
     dtb = tl.load(dtb_ptr + h)
-    q, k, beta, gc, t, tm = _gdn_chunk_load(qkv_ptr, a_ptr, b_ptr, seq, h, c, T, neg_A, dtb, scale, H, D, BT)
-    rr = tl.arange(0, BT)
-    kk = tl.arange(0, D)
-    rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D)
-    v = tl.load(rowp + 2 * H * D + h * D + kk[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
+    q1, k1, rq1, rk1, g1, b1 = _gdn_half(qkv_ptr, a_ptr, b_ptr, seq, h, c * BT, T, neg_A, dtb, scale, H, D, HB)
+    q2, k2, rq2, rk2, g2, b2 = _gdn_half(qkv_ptr, a_ptr, b_ptr, seq, h, c * BT + HB, T, neg_A, dtb, scale, H, D, HB)
+    gc1 = tl.cumsum(g1, axis=0)
+    gc2 = tl.cumsum(g2, axis=0) + tl.sum(g1, axis=0)             # cumsum continues across the two halves
 
-    diff = gc[:, None] - gc[None, :]
-    decay_s = tl.where(rr[:, None] > rr[None, :], tl.exp(diff), 0.0)       # strictly lower
-    decay_i = tl.where(rr[:, None] >= rr[None, :], tl.exp(diff), 0.0)      # lower incl. diagonal
-    q16 = q.to(tl.float16)                                       # |q|, |k| <= 1 after l2norm: safe in fp16
-    k16 = k.to(tl.float16)
-    A = tl.dot(k16, tl.trans(k16)) * beta[:, None] * decay_s    # strictly lower [BT, BT], fp32 accumulate
-    attn = tl.dot(q16, tl.trans(k16)) * decay_i
-
-    # forward substitution: row i of (I+A)^-1 = e_i - sum_{j<i} A[i,j] * row j  (rows j < i are already final)
-    Tm = tl.where(rr[:, None] == rr[None, :], 1.0, 0.0)
-    for i in range(1, BT):
-        a_i = tl.sum(tl.where(rr[:, None] == i, A, 0.0), axis=0)       # row i of A, indexed by j
-        new = tl.sum(a_i[:, None] * Tm, axis=0)                        # sum_j A[i,j] * Tm[j, :]
-        Tm = tl.where(rr[:, None] == i, Tm - new[None, :], Tm)
-
-    egc = tl.exp(gc)
-    gl = tl.sum(tl.where(rr == BT - 1, gc, 0.0), axis=0)               # gc of the chunk's last row
-    w = tl.dot(Tm, k * (beta * egc)[:, None])                          # [BT, D] fp32
-    u = tl.dot(Tm, v * beta[:, None])                                  # [BT, D] fp32
+    rr = tl.arange(0, HB)
+    low_s = rr[:, None] > rr[None, :]
+    low_i = rr[:, None] >= rr[None, :]
+    d11 = tl.exp(tl.where(low_i, gc1[:, None] - gc1[None, :], float("-inf")))   # decay inside block 1
+    d22 = tl.exp(tl.where(low_i, gc2[:, None] - gc2[None, :], float("-inf")))   # decay inside block 2
+    d21 = tl.exp(gc2[:, None] - gc1[None, :])                    # block 2 rows vs block 1 cols: always causal
 
     base = (bh.to(tl.int64) * n_chunks + c) * BT
-    rd = (base + rr[:, None]) * D + kk[None, :]                        # [BT, D] scratch offsets
+    r1 = base + rr                                               # scratch row ids of the two halves
+    r2 = base + HB + rr
+
+    # attn = (q k^T) * decay, lower incl. diagonal; block (1,2) is zero
+    tl.store(attn_ptr + r1[:, None] * BT + rr[None, :], (tl.dot(q1, tl.trans(k1)) * d11).to(tl.float16))
+    tl.store(attn_ptr + r1[:, None] * BT + HB + rr[None, :], tl.zeros([HB, HB], dtype=tl.float16))
+    tl.store(attn_ptr + r2[:, None] * BT + rr[None, :], (tl.dot(q2, tl.trans(k1)) * d21).to(tl.float16))
+    tl.store(attn_ptr + r2[:, None] * BT + HB + rr[None, :], (tl.dot(q2, tl.trans(k2)) * d22).to(tl.float16))
+
+    # A = strict_lower((beta k) k^T * decay), in blocks
+    A11 = tl.where(low_s, tl.dot(k1, tl.trans(k1)) * b1[:, None] * d11, 0.0)
+    A22 = tl.where(low_s, tl.dot(k2, tl.trans(k2)) * b2[:, None] * d22, 0.0)
+    A21 = tl.dot(k2, tl.trans(k1)) * b2[:, None] * d21
+
+    # blocked inverse: [[A11, 0], [A21, A22]]^-1 = [[T11, 0], [-T22 A21 T11, T22]]
+    T11 = _fwd_subst(A11, rr, HB)
+    T22 = _fwd_subst(A22, rr, HB)
+    T21 = -tl.dot(tl.dot(T22, A21, input_precision="ieee"), T11, input_precision="ieee")
+    tl.store(tinv_ptr + r1[:, None] * BT + rr[None, :], T11)
+    tl.store(tinv_ptr + r1[:, None] * BT + HB + rr[None, :], tl.zeros([HB, HB], dtype=tl.float32))
+    tl.store(tinv_ptr + r2[:, None] * BT + rr[None, :], T21)
+    tl.store(tinv_ptr + r2[:, None] * BT + HB + rr[None, :], T22)
+
+    # per-row stats for the prep kernel
+    tl.store(rq_ptr + r1, rq1)
+    tl.store(rq_ptr + r2, rq2)
+    tl.store(rk_ptr + r1, rk1)
+    tl.store(rk_ptr + r2, rk2)
+    tl.store(beta_ptr + r1, b1)
+    tl.store(beta_ptr + r2, b2)
+    tl.store(gc_ptr + r1, gc1)
+    tl.store(gc_ptr + r2, gc2)
+    tl.store(cd_ptr + bh.to(tl.int64) * n_chunks + c, tl.exp(tl.sum(g1, axis=0) + tl.sum(g2, axis=0)))
+
+
+@triton.autotune(
+    configs=[triton.Config({"BD": bd}, num_warps=w, num_stages=1) for bd in (32, 64) for w in (2, 4)],
+    key=["B", "T"],
+)
+@triton.jit
+def gdn_prefill_prep_kernel(qkv_ptr, tinv_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr,
+                            w_ptr, u_ptr, qd_ptr, kd_ptr, B, T, n_chunks,
+                            H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
+    c = tl.program_id(0)
+    bh = tl.program_id(1)
+    seq = bh // H
+    h = bh % H
+    rr = tl.arange(0, BT)
+    cols = tl.program_id(2) * BD + tl.arange(0, BD)              # my BD of the 128 columns
+    t = c * BT + rr
+    tm = t < T
+    base = (bh.to(tl.int64) * n_chunks + c) * BT
+    rows = base + rr
+    rq = tl.load(rq_ptr + rows)
+    rk = tl.load(rk_ptr + rows)
+    beta = tl.load(beta_ptr + rows)
+    gc = tl.load(gc_ptr + rows)
+    Tm = tl.load(tinv_ptr + rows[:, None] * BT + rr[None, :])    # [BT, BT] fp32
+
+    rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D)
+    q = tl.load(rowp + h * D + cols[None, :], mask=tm[:, None], other=0.0).to(tl.float32) * rq[:, None]
+    k = tl.load(rowp + H * D + h * D + cols[None, :], mask=tm[:, None], other=0.0).to(tl.float32) * rk[:, None]
+    v = tl.load(rowp + 2 * H * D + h * D + cols[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
+
+    egc = tl.exp(gc)
+    gl = tl.sum(tl.where(rr == BT - 1, gc, 0.0), axis=0)           # gc of the chunk's last row
+    w = tl.dot(Tm, k * (beta * egc)[:, None], input_precision="ieee")   # [BT, BD]
+    u = tl.dot(Tm, v * beta[:, None], input_precision="ieee")           # [BT, BD]
+
+    rd = rows[:, None] * D + cols[None, :]
     tl.store(w_ptr + rd, w.to(tl.float16))
     tl.store(u_ptr + rd, u)
     tl.store(qd_ptr + rd, (q * egc[:, None]).to(tl.float16))
     tl.store(kd_ptr + rd, (k * tl.exp(gl - gc)[:, None]).to(tl.float16))
-    tl.store(attn_ptr + (base + rr[:, None]) * BT + rr[None, :], attn.to(tl.float16))
-    tl.store(cd_ptr + bh.to(tl.int64) * n_chunks + c, tl.exp(gl))
 
 
 @triton.autotune(
@@ -238,9 +309,14 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     qd = torch.empty(rows, D, device=dev, dtype=torch.float16)
     kd = torch.empty(rows, D, device=dev, dtype=torch.float16)
     attn = torch.empty(rows, BT, device=dev, dtype=torch.float16)
+    tinv = torch.empty(rows, BT, device=dev, dtype=torch.float32)
+    rq, rk, beta, gc = (torch.empty(rows, device=dev, dtype=torch.float32) for _ in range(4))
     cd = torch.empty(B * H * n_chunks, device=dev, dtype=torch.float32)
-    gdn_prefill_prep_kernel[(n_chunks, B * H)](qkv, a, b, A_log, dt_bias, w, u, qd, kd, attn, cd,
-                                               T, n_chunks, scale, H=H, D=D, BT=BT, num_warps=4, num_stages=1)
+    gdn_prefill_inv_kernel[(n_chunks, B * H)](qkv, a, b, A_log, dt_bias, tinv, attn, rq, rk, beta, gc, cd,
+                                              B, T, n_chunks, scale, H=H, D=D, BT=BT, HB=BT // 2)
+    prep_grid = lambda meta: (n_chunks, B * H, triton.cdiv(D, meta["BD"]))
+    gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rq, rk, beta, gc, w, u, qd, kd, B, T, n_chunks,
+                                       H=H, D=D, BT=BT)
     o = torch.empty(B, T, H, D, device=dev, dtype=qkv.dtype)
     state = torch.empty(B, H, D, D, device=dev, dtype=torch.float32)
     grid = lambda meta: (B * H, triton.cdiv(D, meta["BV"]))
