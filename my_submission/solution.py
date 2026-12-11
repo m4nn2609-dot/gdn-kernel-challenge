@@ -124,26 +124,23 @@ def conv1d_decode(x, conv_state, weight):
 #   the 4 matmuls that need S. S stays in fp32 registers; the matmul inputs are fp16 (tensor cores).
 
 @triton.jit
-def _gdn_half(qkv_ptr, a_ptr, b_ptr, seq, h, t0, T, neg_A, dtb, scale,
-              H: tl.constexpr, D: tl.constexpr, HB: tl.constexpr):
-    """HB rows starting at token t0: normalized q (scaled), k as fp16, their row scales, g and beta.
-    Padded rows (t >= T) get q = k = 0, g = 0, beta = 0, exactly like the reference's zero padding."""
-    rr = tl.arange(0, HB)
-    kk = tl.arange(0, D)
-    t = t0 + rr
+def _gdn_gates(a_ptr, b_ptr, seq, h, t0, T, neg_A, dtb, H: tl.constexpr, HB: tl.constexpr):
+    """g (log decay) and beta for HB rows starting at token t0. Padded rows (t >= T) get g = 0, beta = 0,
+    exactly like the reference's zero padding."""
+    t = t0 + tl.arange(0, HB)
     tm = t < T
-    rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D)
-    q = tl.load(rowp + h * D + kk[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
-    k = tl.load(rowp + H * D + h * D + kk[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
-    rq = tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6) * scale          # [HB] l2norm(q) / sqrt(D) as a row scale
-    rk = tl.rsqrt(tl.sum(k * k, axis=1) + 1e-6)                  # [HB]
-    q16 = (q * rq[:, None]).to(tl.float16)                       # |q|, |k| <= 1 after l2norm: safe in fp16
-    k16 = (k * rk[:, None]).to(tl.float16)
     ab = (seq * T + t) * H + h
     x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + dtb
     g = tl.where(tm, neg_A * tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x))), 0.0)
     beta = tl.where(tm, tl.sigmoid(tl.load(b_ptr + ab, mask=tm, other=0.0).to(tl.float32)), 0.0)
-    return q16, k16, rq, rk, g, beta
+    return g, beta
+
+
+@triton.jit
+def _load_half(rowp, col0, cols, tm):
+    """One [HB, BDK] slice of raw q or k: fp32 copy (for the norm) and fp16 copy (for the tensor-core dot)."""
+    x = tl.load(rowp + col0 + cols[None, :], mask=tm[:, None], other=0.0)
+    return x.to(tl.float32), x.to(tl.float16)
 
 
 @triton.jit
@@ -162,19 +159,59 @@ def _fwd_subst(A, rr, HB: tl.constexpr):
 def gdn_prefill_inv_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
                            tinv_ptr, attn_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr, cd_ptr,
                            B, T, n_chunks, scale,
-                           H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, HB: tl.constexpr):
+                           H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, HB: tl.constexpr,
+                           BDK: tl.constexpr):
     c = tl.program_id(0)
     bh = tl.program_id(1)
     seq = bh // H
     h = bh % H
     neg_A = -tl.exp(tl.load(alog_ptr + h))
     dtb = tl.load(dtb_ptr + h)
-    q1, k1, rq1, rk1, g1, b1 = _gdn_half(qkv_ptr, a_ptr, b_ptr, seq, h, c * BT, T, neg_A, dtb, scale, H, D, HB)
-    q2, k2, rq2, rk2, g2, b2 = _gdn_half(qkv_ptr, a_ptr, b_ptr, seq, h, c * BT + HB, T, neg_A, dtb, scale, H, D, HB)
+    g1, b1 = _gdn_gates(a_ptr, b_ptr, seq, h, c * BT, T, neg_A, dtb, H, HB)
+    g2, b2 = _gdn_gates(a_ptr, b_ptr, seq, h, c * BT + HB, T, neg_A, dtb, H, HB)
     gc1 = tl.cumsum(g1, axis=0)
     gc2 = tl.cumsum(g2, axis=0) + tl.sum(g1, axis=0)             # cumsum continues across the two halves
 
     rr = tl.arange(0, HB)
+    t1 = c * BT + rr
+    t2 = t1 + HB
+    tm1 = t1 < T
+    tm2 = t2 < T
+    rowp1 = qkv_ptr + (seq.to(tl.int64) * T + t1[:, None]) * (3 * H * D)
+    rowp2 = qkv_ptr + (seq.to(tl.int64) * T + t2[:, None]) * (3 * H * D)
+
+    # Raw dot products, accumulated over D in slices of BDK columns so no full-width [HB, 128] tile is ever held.
+    # l2norm is a per-row scale, so  (q_i/|q_i|).(k_j/|k_j|) = (q_i.k_j) * rq_i * rk_j  -> apply the norms after.
+    kk11 = tl.zeros([HB, HB], dtype=tl.float32)
+    kk22 = tl.zeros([HB, HB], dtype=tl.float32)
+    kk21 = tl.zeros([HB, HB], dtype=tl.float32)
+    qk11 = tl.zeros([HB, HB], dtype=tl.float32)
+    qk21 = tl.zeros([HB, HB], dtype=tl.float32)
+    qk22 = tl.zeros([HB, HB], dtype=tl.float32)
+    sq1 = tl.zeros([HB], dtype=tl.float32)
+    sq2 = tl.zeros([HB], dtype=tl.float32)
+    sk1 = tl.zeros([HB], dtype=tl.float32)
+    sk2 = tl.zeros([HB], dtype=tl.float32)
+    cols = tl.arange(0, BDK)
+    for d0 in tl.static_range(0, D, BDK):
+        q1f, q1h = _load_half(rowp1, h * D + d0, cols, tm1)
+        q2f, q2h = _load_half(rowp2, h * D + d0, cols, tm2)
+        k1f, k1h = _load_half(rowp1, H * D + h * D + d0, cols, tm1)
+        k2f, k2h = _load_half(rowp2, H * D + h * D + d0, cols, tm2)
+        sq1 += tl.sum(q1f * q1f, axis=1)
+        sq2 += tl.sum(q2f * q2f, axis=1)
+        sk1 += tl.sum(k1f * k1f, axis=1)
+        sk2 += tl.sum(k2f * k2f, axis=1)
+        kk11 += tl.dot(k1h, tl.trans(k1h))
+        kk22 += tl.dot(k2h, tl.trans(k2h))
+        kk21 += tl.dot(k2h, tl.trans(k1h))
+        qk11 += tl.dot(q1h, tl.trans(k1h))
+        qk21 += tl.dot(q2h, tl.trans(k1h))
+        qk22 += tl.dot(q2h, tl.trans(k2h))
+    rq1 = tl.rsqrt(sq1 + 1e-6) * scale                           # l2norm(q) / sqrt(D) as a row scale
+    rq2 = tl.rsqrt(sq2 + 1e-6) * scale
+    rk1 = tl.rsqrt(sk1 + 1e-6)
+    rk2 = tl.rsqrt(sk2 + 1e-6)
     low_s = rr[:, None] > rr[None, :]
     low_i = rr[:, None] >= rr[None, :]
     d11 = tl.exp(tl.where(low_i, gc1[:, None] - gc1[None, :], float("-inf")))   # decay inside block 1
@@ -186,15 +223,18 @@ def gdn_prefill_inv_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
     r2 = base + HB + rr
 
     # attn = (q k^T) * decay, lower incl. diagonal; block (1,2) is zero
-    tl.store(attn_ptr + r1[:, None] * BT + rr[None, :], (tl.dot(q1, tl.trans(k1)) * d11).to(tl.float16))
+    a11 = qk11 * rq1[:, None] * rk1[None, :] * d11
+    a21 = qk21 * rq2[:, None] * rk1[None, :] * d21
+    a22 = qk22 * rq2[:, None] * rk2[None, :] * d22
+    tl.store(attn_ptr + r1[:, None] * BT + rr[None, :], a11.to(tl.float16))
     tl.store(attn_ptr + r1[:, None] * BT + HB + rr[None, :], tl.zeros([HB, HB], dtype=tl.float16))
-    tl.store(attn_ptr + r2[:, None] * BT + rr[None, :], (tl.dot(q2, tl.trans(k1)) * d21).to(tl.float16))
-    tl.store(attn_ptr + r2[:, None] * BT + HB + rr[None, :], (tl.dot(q2, tl.trans(k2)) * d22).to(tl.float16))
+    tl.store(attn_ptr + r2[:, None] * BT + rr[None, :], a21.to(tl.float16))
+    tl.store(attn_ptr + r2[:, None] * BT + HB + rr[None, :], a22.to(tl.float16))
 
     # A = strict_lower((beta k) k^T * decay), in blocks
-    A11 = tl.where(low_s, tl.dot(k1, tl.trans(k1)) * b1[:, None] * d11, 0.0)
-    A22 = tl.where(low_s, tl.dot(k2, tl.trans(k2)) * b2[:, None] * d22, 0.0)
-    A21 = tl.dot(k2, tl.trans(k1)) * b2[:, None] * d21
+    A11 = tl.where(low_s, kk11 * rk1[:, None] * rk1[None, :] * b1[:, None] * d11, 0.0)
+    A22 = tl.where(low_s, kk22 * rk2[:, None] * rk2[None, :] * b2[:, None] * d22, 0.0)
+    A21 = kk21 * rk2[:, None] * rk1[None, :] * b2[:, None] * d21
 
     # blocked inverse: [[A11, 0], [A21, A22]]^-1 = [[T11, 0], [-T22 A21 T11, T22]]
     T11 = _fwd_subst(A11, rr, HB)
@@ -260,38 +300,47 @@ def gdn_prefill_prep_kernel(qkv_ptr, tinv_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr,
 
 @triton.autotune(
     configs=[triton.Config({"BV": bv}, num_warps=w, num_stages=s)
-             for bv in (16, 32, 64) for w in (4, 8) for s in (1, 2)],
+             for bv in (16, 32, 64) for w in (2, 4, 8) for s in (1, 2)],
     key=["B", "T"],
 )
 @triton.jit
 def gdn_prefill_scan_kernel(w_ptr, u_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, state_ptr,
                             B, T, n_chunks,
                             H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+    # The state is kept as two halves of D/2 key rows (S1 = rows 0..63, S2 = rows 64..127) and w/qd/kd are loaded
+    # in matching halves: every matmul then works on [BT, 64] tiles instead of [BT, 128] (far fewer spills).
     bh = tl.program_id(0)
     seq = bh // H
     h = bh % H
-    kk = tl.arange(0, D)
+    D2: tl.constexpr = D // 2
+    kk = tl.arange(0, D2)
     rr = tl.arange(0, BT)
     vv = tl.program_id(1) * BV + tl.arange(0, BV)
-    S = tl.zeros([D, BV], dtype=tl.float32)
+    S1 = tl.zeros([D2, BV], dtype=tl.float32)
+    S2 = tl.zeros([D2, BV], dtype=tl.float32)
     for c in range(0, n_chunks):
         base = (bh.to(tl.int64) * n_chunks + c) * BT
         rd = (base + rr[:, None]) * D
-        w = tl.load(w_ptr + rd + kk[None, :])                          # [BT, D]  fp16
-        qd = tl.load(qd_ptr + rd + kk[None, :])                        # [BT, D]  fp16
-        kd = tl.load(kd_ptr + rd + kk[None, :])                        # [BT, D]  fp16
         u = tl.load(u_ptr + rd + vv[None, :])                          # [BT, BV] fp32
         attn = tl.load(attn_ptr + (base + rr[:, None]) * BT + rr[None, :])   # [BT, BT] fp16
         cd = tl.load(cd_ptr + bh.to(tl.int64) * n_chunks + c)
-        S16 = S.to(tl.float16)                                         # matmul input only; S itself stays fp32
-        vn = u - tl.dot(w, S16)                                        # new values the state doesn't predict
+        S1h = S1.to(tl.float16)                                        # matmul inputs only; S stays fp32
+        S2h = S2.to(tl.float16)
+        # vn = u - w S   (new values the state doesn't predict)
+        vn = u - tl.dot(tl.load(w_ptr + rd + kk[None, :]), S1h) - tl.dot(tl.load(w_ptr + rd + D2 + kk[None, :]), S2h)
         vn16 = vn.to(tl.float16)
-        o = tl.dot(qd, S16) + tl.dot(attn, vn16)
-        S = S * cd + tl.dot(tl.trans(kd), vn16)
+        # o = qd S + attn vn
+        o = (tl.dot(tl.load(qd_ptr + rd + kk[None, :]), S1h) + tl.dot(tl.load(qd_ptr + rd + D2 + kk[None, :]), S2h)
+             + tl.dot(attn, vn16))
+        # S = cd S + kd^T vn
+        S1 = S1 * cd + tl.dot(tl.trans(tl.load(kd_ptr + rd + kk[None, :])), vn16)
+        S2 = S2 * cd + tl.dot(tl.trans(tl.load(kd_ptr + rd + D2 + kk[None, :])), vn16)
         t = c * BT + rr
         optr = o_ptr + ((seq.to(tl.int64) * T + t[:, None]) * H + h) * D + vv[None, :]
         tl.store(optr, o.to(tl.bfloat16), mask=(t < T)[:, None])
-    tl.store(state_ptr + (bh.to(tl.int64) * D + kk[:, None]) * D + vv[None, :], S)
+    sbase = state_ptr + (bh.to(tl.int64) * D + kk[:, None]) * D + vv[None, :]
+    tl.store(sbase, S1)
+    tl.store(sbase + D2 * D, S2)
 
 
 def gdn_prefill(qkv, a, b, A_log, dt_bias):
@@ -313,7 +362,7 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     rq, rk, beta, gc = (torch.empty(rows, device=dev, dtype=torch.float32) for _ in range(4))
     cd = torch.empty(B * H * n_chunks, device=dev, dtype=torch.float32)
     gdn_prefill_inv_kernel[(n_chunks, B * H)](qkv, a, b, A_log, dt_bias, tinv, attn, rq, rk, beta, gc, cd,
-                                              B, T, n_chunks, scale, H=H, D=D, BT=BT, HB=BT // 2)
+                                              B, T, n_chunks, scale, H=H, D=D, BT=BT, HB=BT // 2, BDK=32)
     prep_grid = lambda meta: (n_chunks, B * H, triton.cdiv(D, meta["BD"]))
     gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rq, rk, beta, gc, w, u, qd, kd, B, T, n_chunks,
                                        H=H, D=D, BT=BT)

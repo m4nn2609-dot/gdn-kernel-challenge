@@ -9,7 +9,8 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 KAGGLE = str(ROOT / ".venv" / "Scripts" / "kaggle.exe")
 SLUG = "mannbatra/gdn-runner"
-KEEP = re.compile(r"correctness:|FAIL|\d+x\s*$|Error|Traceback|RESULTS|correct |FAILED|exit code|model ready|Tesla")
+KEEP = re.compile(r"correctness:|FAIL|\d+x\s*$|Error|Traceback|RESULTS|correct |FAILED|exit code|model ready|Tesla"
+                  r"|^B=|regs \d+|stats unavailable|dev script|LATENCY|^prefill_|^decode_|^\[e2e\]")
 
 
 def run(*args):
@@ -19,6 +20,7 @@ def run(*args):
 
 seen = 0
 last_state = None
+t0 = time.time()
 while True:
     state = run("kernels", "status", SLUG).lower().split("status")[-1].strip().strip('"').replace("kernelworkerstatus.", "")
     if state != last_state:
@@ -33,7 +35,8 @@ while True:
         seen = max(seen, len(lines))
     except (json.JSONDecodeError, TypeError):
         pass                                    # logs not available yet (queued / starting)
-    if any(w in state for w in ("complete", "error", "cancel")):
+    # right after a push Kaggle can still report the PREVIOUS run's final status: ignore that for 90 s
+    if any(w in state for w in ("complete", "error", "cancel")) and time.time() - t0 > 90:
         print(f"DONE: {state}", flush=True)
         break
     time.sleep(30)

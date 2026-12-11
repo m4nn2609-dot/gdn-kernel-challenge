@@ -126,6 +126,7 @@ def fetch():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")       # Windows console (cp1252) can't print some log characters
     build(sys.argv[1:])
     print(kaggle("kernels", "push", "-p", str(BUILD), "--accelerator", "NvidiaTeslaT4"))
     time.sleep(15)
