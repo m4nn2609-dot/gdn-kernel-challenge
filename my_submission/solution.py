@@ -380,7 +380,7 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
 @triton.autotune(
     configs=[triton.Config({"BV": bv}, num_warps=w)
              for bv in (8, 16, 32, 64)
-             for w in (2, 4, 8)],
+             for w in (1, 2, 4, 8)],              # 1 warp + BV=8 = FLA's fused_recurrent choice
     key=["B"],
     restore_value=["state_ptr"],          # in-place state: undo the autotune trial runs
 )
@@ -410,10 +410,13 @@ def gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, state_ptr, o_ptr
     # the recurrence on my [D, BV] slice, all fp32 in registers
     sp = state_ptr + bh.to(tl.int64) * D * D + kk[:, None] * D + vv[None, :]   # columns contiguous -> coalesced
     S = tl.load(sp) * tl.exp(g)                              # 1. decay
+    # v6: both reductions read the SAME decayed S, so they can run side by side (no second dependent pass):
+    #   o = (S + k delta^T)^T q = S^T q + (k.q) delta
     kv = tl.sum(S * k[:, None], axis=0)                      # [BV]  (S^T k)[v]
+    sq = tl.sum(S * q[:, None], axis=0)                      # [BV]  (S^T q)[v]
     delta = (v - kv) * beta
+    o = sq + tl.sum(k * q, axis=0) * delta                   # 3. o = S_new^T q without re-reading S_new
     S = S + k[:, None] * delta[None, :]                      # 2. delta-rule update (rank-1)
-    o = tl.sum(S * q[:, None], axis=0)                       # 3. o = S^T q, from the updated S
     tl.debug_barrier()                                       # all reads of the old state done before writing
     tl.store(sp, S)
     tl.store(o_ptr + bh * D + vv, o.to(tl.bfloat16))
@@ -465,18 +468,11 @@ def gated_rmsnorm(x, z, weight, eps):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Part 2 (optional): your own backbone for the end-to-end evaluation (contract: GDN_Kernel_Challenge.pdf, section 4).
-# Without a class named `Backbone`, the end-to-end part runs the organizers' pipeline with the five kernels above.
-# This version is exactly that, written out, so you can see the interface; replace it with your optimized model.
-from gdnbench.backbone import SlotBackbone                                     # noqa: E402
+# Part 2: the backbone lives in fast_backbone.py (next to this file); it uses the five kernels above.
+from fast_backbone import FastBackbone                                         # noqa: E402
 from gdnbench.slots import Slots                                               # noqa: E402
 
 
-class Backbone(SlotBackbone):
+class Backbone(FastBackbone):
     def __init__(self, weights, dims):
-        # weights: your private copy of the bf16 weights ({name: CUDA tensor}); re-layout or quantize them here if you like
-        my_kernels = Slots(conv1d_prefill, conv1d_decode, gdn_prefill, gdn_decode, gated_rmsnorm)
-        super().__init__(weights, dims, my_kernels)
-
-    # prefill(input_ids [B, T], max_len) -> logits [B, vocab]   and   decode(input_ids [B]) -> logits [B, vocab]
-    # are inherited from SlotBackbone; override them in your own backbone.
+        super().__init__(weights, dims, Slots(conv1d_prefill, conv1d_decode, gdn_prefill, gdn_decode, gated_rmsnorm))
