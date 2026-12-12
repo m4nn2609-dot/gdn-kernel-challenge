@@ -15,6 +15,7 @@ Needs the Kaggle API token in ~/.kaggle (never read by this script).
 """
 import base64
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SUB = ROOT / "my_submission"
+SUB = pathlib.Path(os.environ.get("GDN_SUB", ROOT / "my_submission"))   # GDN_SUB: test another copy
 HERE = ROOT / "kaggle_runner"
 BUILD = HERE / "build"
 OUT = HERE / "out"
@@ -128,7 +129,14 @@ def fetch():
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="replace")       # Windows console (cp1252) can't print some log characters
     build(sys.argv[1:])
-    print(kaggle("kernels", "push", "-p", str(BUILD), "--accelerator", "NvidiaTeslaT4"))
+    while True:                                     # Kaggle allows 2 GPU sessions at once; a push over that is refused
+        msg = kaggle("kernels", "push", "-p", str(BUILD), "--accelerator", "NvidiaTeslaT4", check=False)
+        print(msg.strip(), flush=True)
+        if "successfully pushed" in msg:
+            break
+        if "session count" not in msg:
+            sys.exit("push failed")
+        time.sleep(30)
     time.sleep(15)
     final = wait()
     fetch()

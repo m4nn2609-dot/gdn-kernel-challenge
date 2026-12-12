@@ -10,3 +10,8 @@ score.json
 models/
 kaggle_runner/build/
 kaggle_runner/out/
+
+.venv-gpu/
+kernel_lab/build/
+kernel_lab/out/
+colab/*.ipynb

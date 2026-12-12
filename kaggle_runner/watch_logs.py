@@ -10,7 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 KAGGLE = str(ROOT / ".venv" / "Scripts" / "kaggle.exe")
 SLUG = "mannbatra/gdn-runner"
 KEEP = re.compile(r"correctness:|FAIL|\d+x\s*$|Error|Traceback|RESULTS|correct |FAILED|exit code|model ready|Tesla"
-                  r"|^B=|regs \d+|stats unavailable|dev script|LATENCY|^prefill_|^decode_|^\[e2e\]")
+                  r"|^B=|regs \d+|mma in PTX|ptx unavailable|stats unavailable|dev script|LATENCY|^prefill_|^decode_|^\[e2e\]")
 
 
 def run(*args):

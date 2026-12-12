@@ -1,0 +1,113 @@
+diff --git a/my_submission/solution.py b/my_submission/solution.py
+index e98218a..312f9fd 100644
+--- a/my_submission/solution.py
++++ b/my_submission/solution.py
+@@ -121,7 +121,9 @@ def conv1d_decode(x, conv_state, weight):
+ #   It only keeps small 16x16 tiles alive (no register spills, short sequential loop).
+ # Kernel 2 (prep, one program per chunk and BD columns, no loop): w, u, qd, kd from Tinv and the row stats.
+ # Kernel 3 (scan, one program per (sequence, head, BV value columns)): walks the chunks in order and only does
+-#   the 4 matmuls that need S. S stays in fp32 registers; the matmul inputs are fp16 (tensor cores).
++#   the 2 matmuls of the state update. S stays in fp32 registers; the matmul inputs are fp16 (tensor cores).
++#   It saves each chunk's starting state (fp16) and vn.
++# Kernel 4 (out, one program per chunk and BV columns, all in parallel): o = qd S_c + attn vn   (v5 split)
+ 
+ @triton.jit
+ def _gdn_gates(a_ptr, b_ptr, seq, h, t0, T, neg_A, dtb, H: tl.constexpr, HB: tl.constexpr):
+@@ -304,14 +306,16 @@ def gdn_prefill_prep_kernel(qkv_ptr, tinv_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr,
+     key=["B", "T"],
+ )
+ @triton.jit
+-def gdn_prefill_scan_kernel(w_ptr, u_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, state_ptr,
++def gdn_prefill_scan_kernel(w_ptr, u_ptr, kd_ptr, cd_ptr, hs_ptr, vn_ptr, state_ptr,
+                             B, T, n_chunks,
+                             H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+-    # The state is kept as two halves of D/2 key rows (S1 = rows 0..63, S2 = rows 64..127) and w/qd/kd are loaded
++    # v5: the sequential loop only does what NEEDS the running state, i.e. the 2 matmuls of the state update:
++    #   vn = u - w S ;  S = cd S + kd^T vn
++    # Per chunk it saves the state it started from (hs, fp16 = exactly the matmul input the output needs) and vn;
++    # the output o = qd S + attn vn is then computed for ALL chunks in parallel by gdn_prefill_out_kernel.
++    # The state is kept as two halves of D/2 key rows (S1 = rows 0..63, S2 = rows 64..127) and w/kd are loaded
+     # in matching halves: every matmul then works on [BT, 64] tiles instead of [BT, 128] (far fewer spills).
+     bh = tl.program_id(0)
+-    seq = bh // H
+-    h = bh % H
+     D2: tl.constexpr = D // 2
+     kk = tl.arange(0, D2)
+     rr = tl.arange(0, BT)
+@@ -322,27 +326,52 @@ def gdn_prefill_scan_kernel(w_ptr, u_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_pt
+         base = (bh.to(tl.int64) * n_chunks + c) * BT
+         rd = (base + rr[:, None]) * D
+         u = tl.load(u_ptr + rd + vv[None, :])                          # [BT, BV] fp32
+-        attn = tl.load(attn_ptr + (base + rr[:, None]) * BT + rr[None, :])   # [BT, BT] fp16
+         cd = tl.load(cd_ptr + bh.to(tl.int64) * n_chunks + c)
+         S1h = S1.to(tl.float16)                                        # matmul inputs only; S stays fp32
+         S2h = S2.to(tl.float16)
++        hp = hs_ptr + ((bh.to(tl.int64) * n_chunks + c) * D + kk[:, None]) * D + vv[None, :]
++        tl.store(hp, S1h)                                              # state at the START of chunk c
++        tl.store(hp + D2 * D, S2h)
+         # vn = u - w S   (new values the state doesn't predict)
+         vn = u - tl.dot(tl.load(w_ptr + rd + kk[None, :]), S1h) - tl.dot(tl.load(w_ptr + rd + D2 + kk[None, :]), S2h)
+         vn16 = vn.to(tl.float16)
+-        # o = qd S + attn vn
+-        o = (tl.dot(tl.load(qd_ptr + rd + kk[None, :]), S1h) + tl.dot(tl.load(qd_ptr + rd + D2 + kk[None, :]), S2h)
+-             + tl.dot(attn, vn16))
++        tl.store(vn_ptr + rd + vv[None, :], vn16)
+         # S = cd S + kd^T vn
+         S1 = S1 * cd + tl.dot(tl.trans(tl.load(kd_ptr + rd + kk[None, :])), vn16)
+         S2 = S2 * cd + tl.dot(tl.trans(tl.load(kd_ptr + rd + D2 + kk[None, :])), vn16)
+-        t = c * BT + rr
+-        optr = o_ptr + ((seq.to(tl.int64) * T + t[:, None]) * H + h) * D + vv[None, :]
+-        tl.store(optr, o.to(tl.bfloat16), mask=(t < T)[:, None])
+     sbase = state_ptr + (bh.to(tl.int64) * D + kk[:, None]) * D + vv[None, :]
+     tl.store(sbase, S1)
+     tl.store(sbase + D2 * D, S2)
+ 
+ 
++@triton.autotune(
++    configs=[triton.Config({"BV": bv}, num_warps=w, num_stages=s)
++             for bv in (32, 64) for w in (2, 4) for s in (1, 2)],
++    key=["B", "T"],
++)
++@triton.jit
++def gdn_prefill_out_kernel(qd_ptr, attn_ptr, hs_ptr, vn_ptr, o_ptr, B, T, n_chunks,
++                           H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
++    # o = qd S_c + attn vn for one chunk and BV value columns. No loop over chunks -> fully parallel.
++    c = tl.program_id(0)
++    bh = tl.program_id(1)
++    seq = bh // H
++    h = bh % H
++    D2: tl.constexpr = D // 2
++    kk = tl.arange(0, D2)
++    rr = tl.arange(0, BT)
++    vv = tl.program_id(2) * BV + tl.arange(0, BV)
++    base = (bh.to(tl.int64) * n_chunks + c) * BT
++    rd = (base + rr[:, None]) * D
++    hp = hs_ptr + ((bh.to(tl.int64) * n_chunks + c) * D + kk[:, None]) * D + vv[None, :]
++    o = tl.dot(tl.load(qd_ptr + rd + kk[None, :]), tl.load(hp))
++    o += tl.dot(tl.load(qd_ptr + rd + D2 + kk[None, :]), tl.load(hp + D2 * D))
++    o += tl.dot(tl.load(attn_ptr + (base + rr[:, None]) * BT + rr[None, :]), tl.load(vn_ptr + rd + vv[None, :]))
++    t = c * BT + rr
++    optr = o_ptr + ((seq.to(tl.int64) * T + t[:, None]) * H + h) * D + vv[None, :]
++    tl.store(optr, o.to(tl.bfloat16), mask=(t < T)[:, None])
++
++
+ def gdn_prefill(qkv, a, b, A_log, dt_bias):
+     """qkv [B,T,C] bf16, a/b [B,T,H] bf16, A_log/dt_bias [H] fp32 -> (o [B,T,H,D] bf16, state [B,H,D,D] fp32)."""
+     B, T, C = qkv.shape
+@@ -366,10 +395,14 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
+     prep_grid = lambda meta: (n_chunks, B * H, triton.cdiv(D, meta["BD"]))
+     gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rq, rk, beta, gc, w, u, qd, kd, B, T, n_chunks,
+                                        H=H, D=D, BT=BT)
+-    o = torch.empty(B, T, H, D, device=dev, dtype=qkv.dtype)
++    hs = torch.empty(B * H * n_chunks, D, D, device=dev, dtype=torch.float16)   # state at the start of each chunk
++    vn = torch.empty(rows, D, device=dev, dtype=torch.float16)
+     state = torch.empty(B, H, D, D, device=dev, dtype=torch.float32)
+     grid = lambda meta: (B * H, triton.cdiv(D, meta["BV"]))
+-    gdn_prefill_scan_kernel[grid](w, u, qd, kd, attn, cd, o, state, B, T, n_chunks, H=H, D=D, BT=BT)
++    gdn_prefill_scan_kernel[grid](w, u, kd, cd, hs, vn, state, B, T, n_chunks, H=H, D=D, BT=BT)
++    o = torch.empty(B, T, H, D, device=dev, dtype=qkv.dtype)
++    out_grid = lambda meta: (n_chunks, B * H, triton.cdiv(D, meta["BV"]))
++    gdn_prefill_out_kernel[out_grid](qd, attn, hs, vn, o, B, T, n_chunks, H=H, D=D, BT=BT)
+     return o, state
+ 
+ 
