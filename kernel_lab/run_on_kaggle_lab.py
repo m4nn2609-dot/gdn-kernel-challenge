@@ -106,7 +106,7 @@ def wait():
         s = kaggle("kernels", "status", SLUG, check=False).lower()
         state = s.split("status")[-1].strip().strip('"')
         print(f"[{int(time.time() - t0):4d}s] {state}", flush=True)
-        if any(w in s for w in ("complete", "error", "cancel")):
+        if any("kernelworkerstatus." + w in s for w in ("complete", "error", "cancel")):   # not a network "ConnectionError"
             return s
         time.sleep(30)
 
@@ -128,7 +128,10 @@ def fetch():
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="replace")       # Windows console (cp1252) can't print some log characters
     build(sys.argv[1:])
-    print(kaggle("kernels", "push", "-p", str(BUILD), "--accelerator", "NvidiaTeslaT4"))
+    pushed = kaggle("kernels", "push", "-p", str(BUILD), "--accelerator", "NvidiaTeslaT4")
+    print(pushed, flush=True)
+    if "push error" in pushed.lower():              # e.g. both GPU sessions are taken: nothing was started
+        sys.exit("push refused, nothing started")
     time.sleep(15)
     final = wait()
     fetch()

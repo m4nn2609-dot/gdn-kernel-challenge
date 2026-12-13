@@ -107,7 +107,7 @@ def wait():
         s = kaggle("kernels", "status", SLUG, check=False).lower()
         state = s.split("status")[-1].strip().strip('"')
         print(f"[{int(time.time() - t0):4d}s] {state}", flush=True)
-        if any(w in s for w in ("complete", "error", "cancel")):
+        if "has status" in s and any(w in state for w in ("complete", "error", "cancel")):   # a network error is not one
             return s
         time.sleep(30)
 
@@ -128,8 +128,9 @@ def fetch():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="replace")       # Windows console (cp1252) can't print some log characters
-    build(sys.argv[1:])
-    while True:                                     # Kaggle allows 2 GPU sessions at once; a push over that is refused
+    if sys.argv[1:] != ["--watch"]:                # --watch: only wait for the run that is already on Kaggle
+        build(sys.argv[1:])
+    while sys.argv[1:] != ["--watch"]:                                     # Kaggle allows 2 GPU sessions at once; a push over that is refused
         msg = kaggle("kernels", "push", "-p", str(BUILD), "--accelerator", "NvidiaTeslaT4", check=False)
         print(msg.strip(), flush=True)
         if "successfully pushed" in msg:

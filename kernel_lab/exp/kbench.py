@@ -27,11 +27,12 @@ def check(slot, name, fn, shapes=None):
     return ok
 
 
-def race(slot, cands, shapes=None, target_s=1.5):
+def race(slot, cands, shapes=None, target_s=1.5, cast=None):
     """cands: {name: fn}. Prints the median ms per shape. First name is the reference for the ratio column."""
     flush, spin, table = L2Flush(), Spin(1.0), {}
     for s in (shapes or BENCH_SHAPES[slot]):
         args = make_inputs(slot, s, P, 0)
+        if cast: args = tuple(a.to(cast) if isinstance(a, torch.Tensor) and a.dtype == torch.bfloat16 else a for a in args)
         live = {}
         for n, f in cands.items():
             try: run_slot(f, slot, clone_args(args)); live[n] = f
@@ -73,7 +74,7 @@ class Forced:
         return lambda *a, **kw: self.k[g](*a, **kw, **c.kwargs, num_warps=c.num_warps, num_stages=c.num_stages)
 
 
-def survey(slot, module, kernel_name, shapes=None, target_s=8.0, top=7):
+def survey(slot, module, kernel_name, shapes=None, target_s=8.0, top=9, configs=None):
     """Time every autotune config of one kernel (others untouched) with cold L2, per bench shape; print the best ones."""
     tuner = getattr(module, kernel_name); best, score = {}, {}
     fn = getattr(module, slot)
@@ -83,7 +84,7 @@ def survey(slot, module, kernel_name, shapes=None, target_s=8.0, top=7):
             try: return fn(*args)
             finally: setattr(module, kernel_name, tuner)
         return f
-    cands = {str({**c.kwargs, "w": c.num_warps}): with_cfg(c) for c in tuner.configs}
+    cands = {str({**c.kwargs, "w": c.num_warps}): with_cfg(c) for c in (configs or tuner.configs)}
     flush, spin = L2Flush(), Spin(0.5)
     for s in (shapes or BENCH_SHAPES[slot]):
         args = make_inputs(slot, s, P, 0); ip = SPEC[slot]["inplace"]; keep = [args[i].clone() for i in ip]

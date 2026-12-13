@@ -15,3 +15,5 @@ kaggle_runner/out/
 kernel_lab/build/
 kernel_lab/out/
 colab/*.ipynb
+
+kernel_lab/exp/*.log
