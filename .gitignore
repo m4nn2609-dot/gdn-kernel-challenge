@@ -1,5 +1,6 @@
 # local environment / IDE
 .venv/
+.venv-gpu/
 .idea/
 __pycache__/
 *.pyc
@@ -7,13 +8,14 @@ __pycache__/
 # build caches and run outputs
 .build/
 score.json
+score_modal.json
 models/
-kaggle_runner/build/
-kaggle_runner/out/
 
-.venv-gpu/
-kernel_lab/build/
-kernel_lab/out/
-colab/*.ipynb
-
-kernel_lab/exp/*.log
+# private dev tools, experiments and notes: kept on disk, not part of the final project
+CLAUDE.md
+modal_eval.py
+kaggle_runner/
+kernel_lab/
+colab/
+reports/
+research_notes/
