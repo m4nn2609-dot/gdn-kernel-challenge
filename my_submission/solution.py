@@ -1,8 +1,9 @@
-"""Part 1: the five kernels, written in Triton.
+﻿"""Part 1: the five kernels, written in Triton.
 
 Each function has the name and signature the evaluator expects (GDN_Kernel_Challenge.pdf, section 3), allocates its
 outputs, and launches one or more Triton kernels on the current CUDA stream. Inputs are never modified, except the
-state tensors that the spec marks "update in place". All maths is done in fp32; outputs are rounded to the input dtype.
+state tensors that the spec marks "update in place". Sums and the recurrent state are kept in fp32; matmul inputs
+in the chunked gdn_prefill are 16-bit (tensor cores need that), and outputs are rounded to the input dtype.
 
 Credits: the chunked form of the delta rule is from the Gated DeltaNet / DeltaNet papers (Yang et al.). Several kernel
 ideas follow flash-linear-attention ("FLA", MIT licence, https://github.com/fla-org/flash-linear-attention); each place
@@ -19,6 +20,22 @@ import triton.language as tl
 # Any config gives correct results for any size: the bucket only decides which one is used.
 # do_not_specialize: compile one version for all values of these integers (by default Triton also compiles separate
 # versions for "equals 1" and "multiple of 16", which would mean more compiling on the first call of some sizes).
+def _rows(x):
+    """Distance in elements between consecutive rows of x ([B, C] or [B, T, C], columns contiguous), or None if the
+    rows are not evenly spaced. The backbone passes column slices of one wide matmul output (q|k|v|z|b|a): there rows
+    are further apart than C, and the kernels read them in place instead of copying them out first."""
+    if x.stride(-1) != 1:
+        return None
+    if x.dim() == 2:
+        return x.stride(0) if x.shape[0] > 1 else x.shape[1]
+    B, T, C = x.shape
+    if T == 1:
+        return x.stride(0) if B > 1 else C
+    if B > 1 and x.stride(0) != T * x.stride(1):
+        return None
+    return x.stride(1)
+
+
 def _bucket(n):
     """ceil(log4(n)): 1 -> 0, 2..4 -> 1, 5..16 -> 2, 17..64 -> 3, 65..256 -> 4, ..."""
     return ((n - 1).bit_length() + 1) // 2
@@ -32,8 +49,8 @@ def _bucket(n):
              for bt, bc, w in ((16, 64, 4), (16, 128, 4), (16, 256, 8), (32, 64, 4), (32, 128, 4), (32, 256, 8))],
     key=["size_bucket"],
 )
-@triton.jit(do_not_specialize=["T", "size_bucket"])
-def conv1d_prefill_kernel(x_ptr, w_ptr, y_ptr, state_ptr, T, size_bucket,
+@triton.jit(do_not_specialize=["T", "SX", "size_bucket"])
+def conv1d_prefill_kernel(x_ptr, w_ptr, y_ptr, state_ptr, T, SX, size_bucket,
                           C: tl.constexpr, K: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):
     b = tl.program_id(0)
     pt = tl.program_id(1)
@@ -42,15 +59,16 @@ def conv1d_prefill_kernel(x_ptr, w_ptr, y_ptr, state_ptr, T, size_bucket,
     t = t0 + r                                               # [BLOCK_T] my time steps
     c = tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)   # [BLOCK_C] my channels
     cmask = c < C
-    xb = x_ptr + b.to(tl.int64) * T * C                      # start of sequence b (int64: these offsets can pass 2^31)
-    tile = r[:, None] * C + c[None, :]                       # offsets inside the tile: small, so int32 is enough
+    xb = x_ptr + b.to(tl.int64) * T * SX                     # start of sequence b (int64: these offsets can pass 2^31)
+    xtile = r[:, None] * SX + c[None, :]                     # x rows are SX elements apart (SX = C if x is contiguous)
+    tile = r[:, None] * C + c[None, :]                       # y is contiguous. Offsets inside a tile: int32 is enough
 
     acc = tl.zeros([BLOCK_T, BLOCK_C], dtype=tl.float32)
     for j in tl.static_range(K):                             # unrolled at compile time: 4 taps
         back = K - 1 - j                                     # tap j reads `back` steps into the past
         tt = t - back
         m = (tt[:, None] >= 0) & (tt[:, None] < T) & cmask[None, :]
-        xv = tl.load(xb + (t0 - back).to(tl.int64) * C + tile, mask=m, other=0.0)   # other=0 IS the zero padding
+        xv = tl.load(xb + (t0 - back).to(tl.int64) * SX + xtile, mask=m, other=0.0)  # other=0 IS the zero padding
         wv = tl.load(w_ptr + c * K + j, mask=cmask, other=0.0)               # w[c, j]
         acc += xv.to(tl.float32) * wv.to(tl.float32)[None, :]
     y = acc * tl.sigmoid(acc)                                # silu
@@ -62,18 +80,24 @@ def conv1d_prefill_kernel(x_ptr, w_ptr, y_ptr, state_ptr, T, size_bucket,
         js = tl.arange(0, K)                                 # (own name: `j` above is the compile-time loop index)
         ts = T - K + js                                      # [K] the last K time steps
         sm = (ts[None, :] >= 0) & cmask[:, None]
-        sv = tl.load(xb + ts[None, :].to(tl.int64) * C + c[:, None], mask=sm, other=0.0)  # [BLOCK_C, K], plain copy (exact)
+        sv = tl.load(xb + ts[None, :].to(tl.int64) * SX + c[:, None], mask=sm, other=0.0)  # [BLOCK_C, K], plain copy (exact)
         tl.store(state_ptr + b.to(tl.int64) * C * K + c[:, None] * K + js[None, :], sv, mask=cmask[:, None])
 
 
-def conv1d_prefill(x, weight):
-    """x [B,T,C] bf16, weight [C,K] bf16 -> (y [B,T,C] bf16, conv_state [B,C,K] bf16)."""
+def conv1d_prefill(x, weight, state=None):
+    """x [B,T,C] bf16, weight [C,K] bf16 -> (y [B,T,C] bf16, conv_state [B,C,K] bf16).
+    Backbone extras: x may be a column slice of a wider tensor; `state` = where to write conv_state (any 16-bit type)."""
     B, T, C = x.shape
     K = weight.shape[1]
-    y = torch.empty_like(x)
-    state = torch.empty(B, C, K, device=x.device, dtype=x.dtype)
+    SX = _rows(x)
+    if SX is None:
+        x = x.contiguous()
+        SX = C
+    y = torch.empty(B, T, C, device=x.device, dtype=x.dtype)
+    if state is None:
+        state = torch.empty(B, C, K, device=x.device, dtype=x.dtype)
     grid = lambda meta: (B, triton.cdiv(T, meta["BLOCK_T"]), triton.cdiv(C, meta["BLOCK_C"]))
-    conv1d_prefill_kernel[grid](x, weight, y, state, T, _bucket(B * T), C=C, K=K)
+    conv1d_prefill_kernel[grid](x, weight, y, state, T, SX, _bucket(B * T), C=C, K=K)
     return y, state
 
 
@@ -87,15 +111,15 @@ def conv1d_prefill(x, weight):
     key=["size_bucket"],
     restore_value=["state_ptr"],
 )
-@triton.jit(do_not_specialize=["size_bucket"])
-def conv1d_decode_kernel(x_ptr,state_ptr,w_ptr,y_ptr,size_bucket,C:tl.constexpr,BLOCK:tl.constexpr,K:tl.constexpr):
+@triton.jit(do_not_specialize=["SX", "size_bucket"])
+def conv1d_decode_kernel(x_ptr,state_ptr,w_ptr,y_ptr,SX,size_bucket,C:tl.constexpr,BLOCK:tl.constexpr,K:tl.constexpr):
     b=tl.program_id(0).to(tl.int64)
     c=tl.program_id(1)*BLOCK+tl.arange(0,BLOCK)
     j=tl.arange(0,K)
     mask=c[:,None]<C
     st=state_ptr+c[:,None]*K+j[None,:]+b*C*K
     wp=w_ptr+c[:,None]*K+j[None,:]              # weight[c, j]: same layout as the state, minus the batch part
-    xp=x_ptr+b*C+c[:,None]+0*j[None,:]
+    xp=x_ptr+b*SX+c[:,None]+0*j[None,:]          # x rows are SX apart (SX = C if x is contiguous)
     src=tl.where(j[None,:]<(K-1),st+1,xp)       # slot j <- old slot j+1, last slot <- x
     new=tl.load(src,mask=mask)
     w=tl.load(wp,mask=mask)
@@ -110,9 +134,13 @@ def conv1d_decode(x, conv_state, weight):
     """x [B,C] bf16, conv_state [B,C,K] bf16 (update in place), weight [C,K] bf16 -> y [B,C] bf16."""
     B,C=x.shape
     K=weight.shape[1]
-    y=torch.empty_like(x)
+    SX=_rows(x)
+    if SX is None:
+        x=x.contiguous()
+        SX=C
+    y=torch.empty(B,C,device=x.device,dtype=x.dtype)
     grid=lambda meta: (B,triton.cdiv(C,meta["BLOCK"]))   # BLOCK comes from autotune
-    conv1d_decode_kernel[grid](x,conv_state,weight,y,_bucket(B),C=C,K=K)
+    conv1d_decode_kernel[grid](x,conv_state,weight,y,SX,_bucket(B),C=C,K=K)
     return y
 
 
@@ -133,21 +161,25 @@ def conv1d_decode(x, conv_state, weight):
 #   by BLOCKED inversion: the two 16x16 diagonal blocks by forward substitution, the off-diagonal block with two small
 #   matmuls, T21 = -T22 A21 T11. Only 16x16 tiles are alive, so they fit in registers, and the sequential loop is short.
 #   (Standard formula for a block-triangular inverse; FLA inverts its chunks with the same blocking.)
-# Kernel 2 (prep, one program per chunk and BD columns, no loop): w, u, qd, kd from Tinv and the row stats.
+# Kernel 2 (prep, one program per chunk and BD columns, no loop): w and u from Tinv and the row stats.
 # Kernel 3 (scan, one program per (sequence, head, BV value columns)): walks the chunks in order and only does the
-#   matmuls that need S. S stays in fp32 registers. (Same split as FLA's chunk_delta_h: one kernel that loops over
-#   chunks and owns a slice of the state's columns, because the columns never interact.)
-# Scratch buffers use the INPUT's 16-bit type. bf16 inputs can be as large as 1e38, fp16 stops at 65504: storing bf16
-# data in fp16 would overflow to inf for large (but valid) inputs.
+#   matmuls that need S. S stays in fp32 registers. It reads the raw q and k and scales them itself (qd = q e^gc,
+#   kd = k e^(gc_last - gc), with the norms), so these never make a round trip through memory.
+#   (Same split as FLA's chunk_delta_h: one kernel that loops over chunks and owns a slice of the state's columns,
+#   because the columns never interact.)
+# Program ids are ordered so that programs reading the same data (the column blocks of one chunk in prep, of one
+# (sequence, head) in scan) are neighbours: they run at the same time and the second one finds the data in L2.
+# Scratch buffers (w, u, attn) use the INPUT's 16-bit type. bf16 inputs can be as large as 1e38, fp16 stops at 65504:
+# storing bf16 data in fp16 would overflow to inf for large (but valid) inputs. Tinv and the row stats stay fp32.
 # The matmuls take 16-bit inputs because that is what tensor cores (matmul hardware) need; the sums are done in fp32.
 
 @triton.jit
-def _gdn_gates(a_ptr, b_ptr, seq, h, t0, T, neg_A, dtb, H: tl.constexpr, HB: tl.constexpr):
+def _gdn_gates(a_ptr, b_ptr, seq, h, t0, T, SA, neg_A, dtb, H: tl.constexpr, HB: tl.constexpr):
     """g (log decay) and beta for HB rows starting at token t0. Padded rows (t >= T) get g = 0, beta = 0,
-    exactly like the reference's zero padding."""
+    exactly like the reference's zero padding. Rows of a and b are SA elements apart (SA = H if contiguous)."""
     t = t0 + tl.arange(0, HB)
     tm = t < T
-    ab = (seq.to(tl.int64) * T + t0) * H + h + tl.arange(0, HB) * H
+    ab = (seq.to(tl.int64) * T + t) * SA + h
     x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + dtb
     g = tl.where(tm, neg_A * tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x))), 0.0)
     beta = tl.where(tm, tl.sigmoid(tl.load(b_ptr + ab, mask=tm, other=0.0).to(tl.float32)), 0.0)
@@ -173,10 +205,10 @@ def _fwd_subst(A, rr, HB: tl.constexpr):
 
 
 @triton.autotune(configs=[triton.Config({}, num_warps=w, num_stages=1) for w in (1, 2, 4)], key=["size_bucket"])
-@triton.jit(do_not_specialize=["T", "n_chunks", "size_bucket"])
+@triton.jit(do_not_specialize=["T", "SA", "n_chunks", "size_bucket"])
 def gdn_prefill_inv_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
                            tinv_ptr, attn_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr, cd_ptr,
-                           T, n_chunks, size_bucket, scale,
+                           T, SA, n_chunks, size_bucket, scale,
                            H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, HB: tl.constexpr,
                            BDK: tl.constexpr):
     c = tl.program_id(0)
@@ -186,8 +218,8 @@ def gdn_prefill_inv_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
     DT: tl.constexpr = qkv_ptr.dtype.element_ty                  # 16-bit type of the inputs; scratch uses it too
     neg_A = -tl.exp(tl.load(alog_ptr + h))
     dtb = tl.load(dtb_ptr + h)
-    g1, b1 = _gdn_gates(a_ptr, b_ptr, seq, h, c * BT, T, neg_A, dtb, H, HB)
-    g2, b2 = _gdn_gates(a_ptr, b_ptr, seq, h, c * BT + HB, T, neg_A, dtb, H, HB)
+    g1, b1 = _gdn_gates(a_ptr, b_ptr, seq, h, c * BT, T, SA, neg_A, dtb, H, HB)
+    g2, b2 = _gdn_gates(a_ptr, b_ptr, seq, h, c * BT + HB, T, SA, neg_A, dtb, H, HB)
     gc1 = tl.cumsum(g1, axis=0)
     gc2 = tl.cumsum(g2, axis=0) + tl.sum(g1, axis=0)             # cumsum continues across the two halves
 
@@ -281,70 +313,83 @@ def gdn_prefill_inv_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr,
     key=["size_bucket"],
 )
 @triton.jit(do_not_specialize=["T", "n_chunks", "size_bucket"])
-def gdn_prefill_prep_kernel(qkv_ptr, tinv_ptr, rq_ptr, rk_ptr, beta_ptr, gc_ptr,
-                            w_ptr, u_ptr, qd_ptr, kd_ptr, T, n_chunks, size_bucket,
+def gdn_prefill_prep_kernel(qkv_ptr, tinv_ptr, rk_ptr, beta_ptr, gc_ptr,
+                            w_ptr, u_ptr, T, n_chunks, size_bucket,
                             H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
-    c = tl.program_id(0)
-    bh = tl.program_id(1)
+    # neighbouring program ids = the column blocks of one chunk: they share the chunk's rows and Tinv via L2
+    ND: tl.constexpr = D // BD
+    pid = tl.program_id(0)
+    c = (pid // ND) % n_chunks
+    bh = pid // (ND * n_chunks)
     seq = bh // H
     h = bh % H
     rr = tl.arange(0, BT)
     DT: tl.constexpr = qkv_ptr.dtype.element_ty
-    cols = tl.program_id(2) * BD + tl.arange(0, BD)              # my BD of the 128 columns
+    cols = (pid % ND) * BD + tl.arange(0, BD)                    # my BD of the 128 columns
     t = c * BT + rr
     tm = t < T
     base = (bh.to(tl.int64) * n_chunks + c) * BT
     rows = base + rr
-    rq = tl.load(rq_ptr + rows)
     rk = tl.load(rk_ptr + rows)
     beta = tl.load(beta_ptr + rows)
     gc = tl.load(gc_ptr + rows)
     Tm = tl.load(tinv_ptr + rows[:, None] * BT + rr[None, :])    # [BT, BT] fp32
 
     rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D)
-    q = tl.load(rowp + h * D + cols[None, :], mask=tm[:, None], other=0.0).to(tl.float32) * rq[:, None]
     k = tl.load(rowp + H * D + h * D + cols[None, :], mask=tm[:, None], other=0.0).to(tl.float32) * rk[:, None]
     v = tl.load(rowp + 2 * H * D + h * D + cols[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
 
     egc = tl.exp(gc)
-    gl = tl.sum(tl.where(rr == BT - 1, gc, 0.0), axis=0)           # gc of the chunk's last row
     w = tl.dot(Tm, k * (beta * egc)[:, None], input_precision="ieee")   # [BT, BD]
     u = tl.dot(Tm, v * beta[:, None], input_precision="ieee")           # [BT, BD]
 
     rd = rows[:, None] * D + cols[None, :]
     tl.store(w_ptr + rd, w.to(DT))
-    tl.store(u_ptr + rd, u)
-    tl.store(qd_ptr + rd, (q * egc[:, None]).to(DT))
-    tl.store(kd_ptr + rd, (k * tl.exp(gl - gc)[:, None]).to(DT))
+    tl.store(u_ptr + rd, u.to(DT))
 
 
 @triton.autotune(
-    configs=[triton.Config({"BV": bv}, num_warps=w, num_stages=1)
-             for bv, w in ((16, 4), (16, 8), (32, 2), (32, 4), (32, 8), (64, 4))],
+    # num_stages=2: Triton loads the next chunk's tiles while the current chunk is computed (Ampere and newer copy
+    # memory to shared memory in the background); with one long sequence the loop's waiting on memory is most of the time
+    configs=[triton.Config({"BV": bv}, num_warps=w, num_stages=st)
+             for bv, w, st in ((16, 4, 1), (16, 8, 1), (32, 2, 1), (32, 4, 1), (32, 8, 1), (64, 4, 1),
+                               (16, 4, 2), (32, 4, 2), (16, 8, 2))],
     key=["batch_bucket", "len_bucket"],   # two buckets: B decides how many programs run at once, T how long each one is
 )
 @triton.jit(do_not_specialize=["T", "n_chunks", "batch_bucket", "len_bucket"])
-def gdn_prefill_scan_kernel(w_ptr, u_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, state_ptr,
+def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, w_ptr, u_ptr, attn_ptr, cd_ptr, o_ptr, state_ptr,
                             T, n_chunks, batch_bucket, len_bucket,
                             H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
-    # The state is kept as two halves of D/2 key rows (S1 = rows 0..63, S2 = rows 64..127) and w/qd/kd are loaded
+    # The state is kept as two halves of D/2 key rows (S1 = rows 0..63, S2 = rows 64..127) and w, q, k are loaded
     # in matching halves: every matmul then works on [BT, 64] tiles instead of [BT, 128] (far fewer spills).
-    bh = tl.program_id(0)
+    # The NV programs of one (sequence, head) read the same w, q, k: give them neighbouring program ids, so they run
+    # at the same time and the second reader finds the data in the L2 cache.
+    NV: tl.constexpr = D // BV
+    pid = tl.program_id(0)
+    bh = pid // NV
     seq = bh // H
     h = bh % H
     D2: tl.constexpr = D // 2
     DT: tl.constexpr = w_ptr.dtype.element_ty
     kk = tl.arange(0, D2)
     rr = tl.arange(0, BT)
-    vv = tl.program_id(1) * BV + tl.arange(0, BV)
+    vv = (pid % NV) * BV + tl.arange(0, BV)
     S1 = tl.zeros([D2, BV], dtype=tl.float32)
     S2 = tl.zeros([D2, BV], dtype=tl.float32)
     for c in range(0, n_chunks):
         base = (bh.to(tl.int64) * n_chunks + c) * BT
         rd = (base + rr[:, None]) * D
-        u = tl.load(u_ptr + rd + vv[None, :])                          # [BT, BV] fp32
+        u = tl.load(u_ptr + rd + vv[None, :]).to(tl.float32)            # [BT, BV] (stored in 16 bits)
         attn = tl.load(attn_ptr + (base + rr[:, None]) * BT + rr[None, :])   # [BT, BT]
         cd = tl.load(cd_ptr + bh.to(tl.int64) * n_chunks + c)
+        # qd = l2norm(q)/sqrt(D) * e^gc and kd = l2norm(k) * e^(gc_last - gc), made here from the raw q and k:
+        # the same numbers prep used to write to memory, without the round trip
+        gc = tl.load(gc_ptr + base + rr)
+        sq = tl.load(rq_ptr + base + rr) * tl.exp(gc)
+        sk = tl.load(rk_ptr + base + rr) * tl.exp(tl.load(gc_ptr + base + BT - 1) - gc)
+        t = c * BT + rr
+        tm = (t < T)[:, None]
+        rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D) + h * D + kk[None, :]
         S1h = S1.to(DT)                                        # matmul inputs only; S stays fp32
         S2h = S2.to(DT)
         # vn = u - w S   (new values the state doesn't predict)
@@ -353,23 +398,22 @@ def gdn_prefill_scan_kernel(w_ptr, u_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_pt
         vn = u - tl.dot(w1, S1h) - tl.dot(w2, S2h)
         vnh = vn.to(DT)
         # o = qd S + attn vn
-        q1 = tl.load(qd_ptr + rd + kk[None, :])
-        q2 = tl.load(qd_ptr + rd + D2 + kk[None, :])
+        q1 = (tl.load(rowp, mask=tm, other=0.0).to(tl.float32) * sq[:, None]).to(DT)
+        q2 = (tl.load(rowp + D2, mask=tm, other=0.0).to(tl.float32) * sq[:, None]).to(DT)
         o = tl.dot(q1, S1h) + tl.dot(q2, S2h) + tl.dot(attn, vnh)
         # S = cd S + kd^T vn
-        k1 = tl.load(kd_ptr + rd + kk[None, :])
-        k2 = tl.load(kd_ptr + rd + D2 + kk[None, :])
+        k1 = (tl.load(rowp + H * D, mask=tm, other=0.0).to(tl.float32) * sk[:, None]).to(DT)
+        k2 = (tl.load(rowp + H * D + D2, mask=tm, other=0.0).to(tl.float32) * sk[:, None]).to(DT)
         S1 = S1 * cd + tl.dot(tl.trans(k1), vnh)
         S2 = S2 * cd + tl.dot(tl.trans(k2), vnh)
-        t = c * BT + rr
         optr = o_ptr + ((seq.to(tl.int64) * T + t[:, None]) * H + h) * D + vv[None, :]
-        tl.store(optr, o.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
+        tl.store(optr, o.to(o_ptr.dtype.element_ty), mask=tm)
     sbase = state_ptr + (bh.to(tl.int64) * D + kk[:, None]) * D + vv[None, :]
-    tl.store(sbase, S1)
-    tl.store(sbase + D2 * D, S2)
+    tl.store(sbase, S1.to(state_ptr.dtype.element_ty))         # fp32 for the slot; the backbone keeps 16 bits
+    tl.store(sbase + D2 * D, S2.to(state_ptr.dtype.element_ty))
 
 
-def _prefill_chunked(qkv, a, b, A_log, dt_bias):
+def _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state):
     B, T, C = qkv.shape
     H = A_log.numel()
     D = C // (3 * H)
@@ -379,22 +423,19 @@ def _prefill_chunked(qkv, a, b, A_log, dt_bias):
     dev = qkv.device
     rows = B * H * n_chunks * BT
     w = torch.empty(rows, D, device=dev, dtype=qkv.dtype)          # scratch, per chunk
-    u = torch.empty(rows, D, device=dev, dtype=torch.float32)
-    qd = torch.empty(rows, D, device=dev, dtype=qkv.dtype)
-    kd = torch.empty(rows, D, device=dev, dtype=qkv.dtype)
+    u = torch.empty(rows, D, device=dev, dtype=qkv.dtype)
     attn = torch.empty(rows, BT, device=dev, dtype=qkv.dtype)
     tinv = torch.empty(rows, BT, device=dev, dtype=torch.float32)
     rq, rk, beta, gc = (torch.empty(rows, device=dev, dtype=torch.float32) for _ in range(4))
     cd = torch.empty(B * H * n_chunks, device=dev, dtype=torch.float32)
     gdn_prefill_inv_kernel[(n_chunks, B * H)](qkv, a, b, A_log, dt_bias, tinv, attn, rq, rk, beta, gc, cd,
-                                              T, n_chunks, _bucket(B * T), scale, H=H, D=D, BT=BT, HB=BT // 2, BDK=32)
-    prep_grid = lambda meta: (n_chunks, B * H, triton.cdiv(D, meta["BD"]))
-    gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rq, rk, beta, gc, w, u, qd, kd, T, n_chunks, _bucket(B * T),
+                                              T, SA, n_chunks, _bucket(B * T), scale, H=H, D=D, BT=BT, HB=BT // 2, BDK=32)
+    prep_grid = lambda meta: (n_chunks * B * H * (D // meta["BD"]),)
+    gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rk, beta, gc, w, u, T, n_chunks, _bucket(B * T),
                                        H=H, D=D, BT=BT)
     o = torch.empty(B, T, H, D, device=dev, dtype=qkv.dtype)
-    state = torch.empty(B, H, D, D, device=dev, dtype=torch.float32)
-    grid = lambda meta: (B * H, triton.cdiv(D, meta["BV"]))
-    gdn_prefill_scan_kernel[grid](w, u, qd, kd, attn, cd, o, state, T, n_chunks, _bucket(B), _bucket(T),
+    grid = lambda meta: (B * H * (D // meta["BV"]),)
+    gdn_prefill_scan_kernel[grid](qkv, rq, rk, gc, w, u, attn, cd, o, state, T, n_chunks, _bucket(B), _bucket(T),
                                   H=H, D=D, BT=BT)
     return o, state
 
@@ -409,8 +450,8 @@ def _prefill_chunked(qkv, a, b, A_log, dt_bias):
 # Kernel 1 (stats, all tokens in parallel): the 5 numbers per token that every column needs, computed once.
 # Kernel 2 (steps): the loop over the tokens.
 
-@triton.jit(do_not_specialize=["T"])
-def gdn_prefill_stats_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, stat_ptr, T, scale,
+@triton.jit(do_not_specialize=["T", "SA"])
+def gdn_prefill_stats_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, stat_ptr, T, SA, scale,
                              H: tl.constexpr, D: tl.constexpr, NT: tl.constexpr):
     """One program = NT tokens of one (sequence, head)."""
     seq = tl.program_id(0).to(tl.int64)
@@ -423,7 +464,7 @@ def gdn_prefill_stats_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, stat_ptr,
     rq = tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6) * scale          # l2norm(q) / sqrt(D) = q * rq
     rk = tl.rsqrt(tl.sum(k * k, axis=1) + 1e-6)                  # l2norm(k) = k * rk
     kq = tl.sum(k * q, axis=1)
-    ab = (seq * T + t) * H + h
+    ab = (seq * T + t) * SA + h                                  # rows of a and b are SA apart (SA = H if contiguous)
     x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + tl.load(dtb_ptr + h)
     softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
     decay = tl.exp(-tl.exp(tl.load(alog_ptr + h)) * softplus)
@@ -488,29 +529,39 @@ def gdn_prefill_steps_kernel(qkv_ptr, stat_ptr, o_ptr, state_ptr, T, batch_bucke
         S = S * decay + k * d
         o = decay_rq * Sq + kq * d
         tl.store(op + t.to(tl.int64) * (H * D) + cols, o.to(o_ptr.dtype.element_ty))     # (all RO copies are equal)
-    tl.store(state_ptr + bh.to(tl.int64) * D * D + rows * D + cols, S)
+    tl.store(state_ptr + bh.to(tl.int64) * D * D + rows * D + cols, S.to(state_ptr.dtype.element_ty))
 
 
-def _prefill_steps(qkv, a, b, A_log, dt_bias):
+def _prefill_steps(qkv, a, b, A_log, dt_bias, SA, state):
     B, T, C = qkv.shape
     H = A_log.numel()
     D = C // (3 * H)
     NT = 4
     stat = torch.empty(B * H * T, 8, device=qkv.device, dtype=torch.float32)
-    gdn_prefill_stats_kernel[(B, triton.cdiv(T, NT), H)](qkv, a, b, A_log, dt_bias, stat, T, D ** -0.5,
+    gdn_prefill_stats_kernel[(B, triton.cdiv(T, NT), H)](qkv, a, b, A_log, dt_bias, stat, T, SA, D ** -0.5,
                                                          H=H, D=D, NT=NT, num_warps=1)
     o = torch.empty(B, T, H, D, device=qkv.device, dtype=qkv.dtype)
-    state = torch.empty(B, H, D, D, device=qkv.device, dtype=torch.float32)
     grid = lambda meta: (D // (meta["CO"] * meta["CI"]), B * H)
     gdn_prefill_steps_kernel[grid](qkv, stat, o, state, T, _bucket(B), _bucket(T), H=H, D=D)
     return o, state
 
 
-def gdn_prefill(qkv, a, b, A_log, dt_bias):
-    """qkv [B,T,C] bf16, a/b [B,T,H] bf16, A_log/dt_bias [H] fp32 -> (o [B,T,H,D] bf16, state [B,H,D,D] fp32)."""
+def gdn_prefill(qkv, a, b, A_log, dt_bias, state=None):
+    """qkv [B,T,C] bf16, a/b [B,T,H] bf16, A_log/dt_bias [H] fp32 -> (o [B,T,H,D] bf16, state [B,H,D,D] fp32).
+    Backbone extras: a and b may be column slices of a wider tensor; `state` = where to write the final state."""
+    B, T, C = qkv.shape
+    H = A_log.numel()
+    qkv = qkv.contiguous()                                   # (no copy when it already is)
+    SA = _rows(a)
+    if SA is None or b.stride() != a.stride():
+        a, b = a.contiguous(), b.contiguous()
+        SA = H
+    if state is None:
+        state = torch.empty(B, H, C // (3 * H), C // (3 * H), device=qkv.device, dtype=torch.float32)
     triton_has_tensor_cores = torch.cuda.get_device_capability(qkv.device)[0] >= 8
     prefill = _prefill_chunked if triton_has_tensor_cores else _prefill_steps
-    return prefill(qkv, a, b, A_log, dt_bias)
+    o, _ = prefill(qkv, a, b, A_log, dt_bias, SA, state)
+    return o, state
 
 
 # One program = one (sequence, head) pair and BV columns (value dims) of its 128x128 fp32 state S[k, v].
@@ -519,12 +570,13 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
 # writes it back once. The state (64 KB per head) is ~all of the memory traffic.
 @triton.autotune(
     configs=[triton.Config({"BV": bv}, num_warps=w)
-             for bv, w in ((8, 1), (16, 2), (32, 1), (32, 4), (64, 2), (64, 4))],   # 1 warp + BV=8 = FLA's fused_recurrent choice
+             for bv, w in ((8, 1), (16, 2), (32, 1), (32, 4), (64, 2), (64, 4), (64, 8), (128, 4), (128, 8))],
+    # (1 warp + BV=8 = FLA's fused_recurrent choice; BV=128 = one program per head: fewest programs, longest rows)
     key=["size_bucket"],
     restore_value=["state_ptr"],          # in-place state: undo the autotune trial runs
 )
-@triton.jit(do_not_specialize=["size_bucket"])
-def gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, state_ptr, o_ptr, size_bucket, scale,
+@triton.jit(do_not_specialize=["SA", "size_bucket"])
+def gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, state_ptr, o_ptr, SA, size_bucket, scale,
                       H: tl.constexpr, D: tl.constexpr, BV: tl.constexpr):
     bh = tl.program_id(0)                                    # = seq * H + head
     seq = bh // H
@@ -541,10 +593,10 @@ def gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, state_ptr, o_ptr
     k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)           # l2norm(k)
 
     # per-head scalars: decay g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b)
-    x = tl.load(a_ptr + bh).to(tl.float32) + tl.load(dtb_ptr + h)
+    x = tl.load(a_ptr + seq * SA + h).to(tl.float32) + tl.load(dtb_ptr + h)    # rows of a, b: SA apart
     softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))     # same threshold as torch's softplus
     g = -tl.exp(tl.load(alog_ptr + h)) * softplus
-    beta = tl.sigmoid(tl.load(b_ptr + bh).to(tl.float32))
+    beta = tl.sigmoid(tl.load(b_ptr + seq * SA + h).to(tl.float32))
 
     # the recurrence on my [D, BV] slice, all fp32 in registers
     sp = state_ptr + bh.to(tl.int64) * D * D + kk[:, None] * D + vv[None, :]   # columns contiguous -> coalesced
@@ -557,7 +609,7 @@ def gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, state_ptr, o_ptr
     o = sq + tl.sum(k * q, axis=0) * delta                   # 3. o = S_new^T q without re-reading S_new
     S = S + k[:, None] * delta[None, :]                      # 2. delta-rule update (rank-1)
     tl.debug_barrier()                                       # all reads of the old state done before writing
-    tl.store(sp, S)
+    tl.store(sp, S.to(state_ptr.dtype.element_ty))           # fp32 here; the backbone may keep its state in 16 bits
     tl.store(o_ptr + bh.to(tl.int64) * D + vv, o.to(o_ptr.dtype.element_ty))
 
 
@@ -566,9 +618,14 @@ def gdn_decode(qkv, a, b, A_log, dt_bias, state):
     B = qkv.shape[0]
     H = A_log.numel()
     D = qkv.shape[1] // (3 * H)
+    qkv = qkv.contiguous()                                   # (no copy when it already is)
+    SA = _rows(a)                                            # the backbone passes column slices of a wider tensor
+    if SA is None or b.stride() != a.stride():
+        a, b = a.contiguous(), b.contiguous()
+        SA = H
     o = torch.empty(B, H, D, device=qkv.device, dtype=qkv.dtype)
     grid = lambda meta: (B * H, triton.cdiv(D, meta["BV"]))
-    gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, _bucket(B), D ** -0.5, H=H, D=D)
+    gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, SA, _bucket(B), D ** -0.5, H=H, D=D)
     return o
 
 
@@ -579,8 +636,8 @@ def gdn_decode(qkv, a, b, A_log, dt_bias, state):
              for r, w in ((1, 1), (4, 1), (4, 8), (8, 2), (8, 8), (16, 1))],
     key=["size_bucket"],
 )
-@triton.jit(do_not_specialize=["N","size_bucket"])
-def my_kernel(x_ptr,z_ptr,y_ptr,w_ptr,eps,N,size_bucket,D:tl.constexpr,ROWS:tl.constexpr):
+@triton.jit(do_not_specialize=["N","SZ","size_bucket"])
+def my_kernel(x_ptr,z_ptr,y_ptr,w_ptr,eps,N,SZ,size_bucket,D:tl.constexpr,ROWS:tl.constexpr,ZH:tl.constexpr):
     pid=tl.program_id(0)                        # one program = one tile of ROWS rows
     r0=tl.arange(0,ROWS)                        # [ROWS]  row number inside the tile
     rows=pid*ROWS+r0                            # [ROWS]  which rows this program owns
@@ -588,7 +645,8 @@ def my_kernel(x_ptr,z_ptr,y_ptr,w_ptr,eps,N,size_bucket,D:tl.constexpr,ROWS:tl.c
     offs=pid.to(tl.int64)*ROWS*D+(r0[:,None]*D+cols[None,:])   # [ROWS, D] memory position of every element (int64)
     mask=rows[:,None]<N                         # [ROWS, 1] last tile may run past row N-1
     x=tl.load(x_ptr+offs,mask=mask,other=0.0).to(tl.float32)
-    z=tl.load(z_ptr+offs,mask=mask,other=0.0).to(tl.float32)
+    zoffs=(rows//ZH).to(tl.int64)[:,None]*SZ+((rows%ZH)*D)[:,None]+cols[None,:]   # = offs when z is plain [N, D]
+    z=tl.load(z_ptr+zoffs,mask=mask,other=0.0).to(tl.float32)
     w=tl.load(w_ptr+cols)                       # [D] same weight for every row
     x_sq=x*x                                    # keep x untouched, we need it below
     mean_sq=tl.sum(x_sq,axis=1)/D               # [ROWS] one mean per row (sum across columns)
@@ -599,11 +657,22 @@ def my_kernel(x_ptr,z_ptr,y_ptr,w_ptr,eps,N,size_bucket,D:tl.constexpr,ROWS:tl.c
 
 
 def gated_rmsnorm(x, z, weight, eps):
-    """x/z [N,D] bf16, weight [D] fp32, eps float -> y [N,D] bf16."""
-    y=torch.empty_like(x)
+    """x/z [N,D] bf16, weight [D] fp32, eps float -> y [N,D] bf16.
+    Backbone extra: z may also be [B, T, H*D] (a column slice of a wider tensor), row r of x pairing with token
+    r // H, head r % H of z; it is then read in place instead of being copied out first."""
+    x=x.contiguous()
     N,D=x.shape
+    y=torch.empty(N,D,device=x.device,dtype=x.dtype)
+    ZH,SZ=1,D                                   # plain [N, D]: one "head" per row, rows D apart
+    if z.dim()==3:
+        ZH,SZ=z.shape[-1]//D,_rows(z)
+        if SZ is None:
+            z=z.contiguous()
+            SZ=z.shape[-1]
+    else:
+        z=z.contiguous()
     grid=lambda meta: (triton.cdiv(N,meta["ROWS"]),)   # grid depends on the ROWS autotune picks
-    my_kernel[grid](x,z,y,weight,eps,N,_bucket(N),D=D)
+    my_kernel[grid](x,z,y,weight,eps,N,SZ,_bucket(N),D=D,ZH=ZH)
     return y
 
 

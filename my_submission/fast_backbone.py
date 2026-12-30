@@ -3,14 +3,23 @@
 What is different from the organizers' pipeline (gdnbench/model.py); the math is the same:
   1. Matmuls run in fp16 instead of bf16. Turing GPUs (T4) have tensor cores for fp16 but not for bf16, and on newer
      GPUs both are equally fast. The residual stream and all norms stay in fp32, so nothing accumulates in fp16.
-  2. Projections that read the same input are one matmul: qkv+z+b+a, q+k+v, gate+up.
+  2. Projections that read the same input are one matmul: qkv+z+b+a, q+k+v, gate+up. The kernels read the column
+     slices of that output (and write the decode states) in place, so nothing is copied out first.
   3. Small steps between matmuls are fused Triton kernels: "residual add + RMSNorm" and "silu(gate) * up".
   4. One decode step is recorded once as a CUDA graph and then replayed, so Python and per-kernel launch cost vanish.
      A graph needs fixed addresses, so the KV cache, conv state, delta-rule state, position and token ids live in
      preallocated buffers (DecodeState). The graph stores WHAT to run, never results: every replay recomputes all.
-  5. One vector at a time (decode with batch 1) uses 8-bit copies of the weights: there the time goes into reading the
-     weights from memory, and 8 bits are half the bytes of fp16. With more vectors per step, fp16 matmuls are faster.
-  6. Big prefills run in slices of the batch, so batch 64 x 4096 tokens fits in memory.
+  5. Matmuls with few vectors (decode, batch <= SMALL_M) use 8-bit copies of the weights: there the time goes into
+     reading the weights from memory, and 8 bits are half the bytes of fp16. One vector: a matrix-vector kernel. 2 to
+     SMALL_M vectors: a matmul kernel that turns the 8-bit weights back into fp16 in registers and uses the tensor
+     cores (only on GPUs where Triton has them, sm_80+); for matrices with few rows it splits the columns over several
+     programs and add_rmsnorm adds the partial sums. More vectors per step: fp16 matmuls are faster.
+  6. The delta-rule state kept between decode steps is stored in fp16 (the kernels compute in fp32 and round when they
+     store it). With batch 64 this state is most of the bytes a decode step moves, so storing half the bytes
+     makes the step faster.
+  7. Big prefills run in slices of the batch, so batch 64 x 4096 tokens fits in memory.
+  8. Decode attention is one Triton kernel pair (flash-decoding, see attn_decode): it reads each cached K/V row once,
+     only up to the current position, and on sm_80+ prefill attention lets flash attention share k/v heads itself.
 """
 import torch
 import torch.nn.functional as F
@@ -21,13 +30,18 @@ FP16 = torch.float16
 PREFILL_TOKENS = 16384          # at most this many tokens (batch x length) go through the layers at once
 CAP_STEP = 64                   # KV-cache length is rounded up to a multiple of this
 GROUP = 32                      # 8-bit weights: this many neighbouring weights of a row share one scale
+SSM_DTYPE = torch.float16       # type of the delta-rule state kept between decode steps (point 6 above)
+SMALL_M = 64                    # up to this many vectors per matmul use the 8-bit weights (with tensor cores)
+TENSOR_CORES = torch.cuda.get_device_capability()[0] >= 8   # Triton's tl.dot uses tensor cores from Ampere (sm_80) on
+SMS = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count   # read only, to size grids
 
 
 # ---------------------------------------------------------------- fused kernels between the matmuls
 @triton.jit
 def add_rmsnorm_kernel(h_ptr, x_ptr, w_ptr, y_ptr, N, eps,
-                       D: tl.constexpr, ROWS: tl.constexpr, ADD: tl.constexpr):
+                       D: tl.constexpr, ROWS: tl.constexpr, ADD: tl.constexpr, S: tl.constexpr):
     """h += x (fp32 residual, in place; skipped if not ADD), then y = h / rms(h) * (1 + w) in fp16.
+    x may be S partial sums of a split matmul ([S, N, D], see Linear): they are added up here.
     One program = ROWS full rows, because the mean needs the whole row."""
     r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     c = tl.arange(0, D)
@@ -35,7 +49,8 @@ def add_rmsnorm_kernel(h_ptr, x_ptr, w_ptr, y_ptr, N, eps,
     m = r[:, None] < N
     h = tl.load(h_ptr + off, mask=m, other=0.0)
     if ADD:
-        h += tl.load(x_ptr + off, mask=m, other=0.0).to(tl.float32)
+        for i in tl.static_range(S):
+            h += tl.load(x_ptr + i * N * D + off, mask=m, other=0.0).to(tl.float32)
         tl.store(h_ptr + off, h, mask=m)
     inv_rms = tl.rsqrt(tl.sum(h * h, axis=1) / D + eps)
     w = tl.load(w_ptr + c)
@@ -55,24 +70,213 @@ def silu_mul_kernel(gu_ptr, y_ptr, N, M: tl.constexpr, ROWS: tl.constexpr, COLS:
     tl.store(y_ptr + r[:, None].to(tl.int64) * M + c[None, :], y.to(tl.float16), mask=m)
 
 
+@triton.autotune(
+    configs=[triton.Config({"ROWS": r}, num_warps=w) for r, w in ((1, 1), (2, 1), (2, 2), (4, 2), (4, 4), (8, 4))],
+    key=["R", "C"],      # one choice per matrix shape (6 shapes in this model), made on the GPU it runs on
+)
 @triton.jit
-def int8_matvec_kernel(x_ptr, q_ptr, s_ptr, y_ptr, C: tl.constexpr, STRIP: tl.constexpr, GROUP: tl.constexpr):
-    """y = W x, where W[r, c] = q[r, c] * s[r, c // GROUP]. One program = one row of W = one number of y.
-    The row is read in strips of STRIP columns: a tile must be a power of 2, and one matrix has 3584 = 7 * 512 columns."""
-    r = tl.program_id(0)
+def int8_matvec_kernel(x_ptr, q_ptr, s_ptr, y_ptr, R, C: tl.constexpr, STRIP: tl.constexpr, GROUP: tl.constexpr,
+                       ROWS: tl.constexpr):
+    """y = W x, where W[r, c] = q[r, c] * s[r, c // GROUP]. One program = ROWS rows of W = ROWS numbers of y.
+    The rows are read in strips of STRIP columns: a tile must be a power of 2, and one matrix has 3584 = 7 * 512 columns.
+    Few rows per program = many small programs; more rows = fewer, bigger ones with more loads in flight each. Which is
+    faster depends on the GPU, so autotune picks."""
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)                            # [ROWS] my rows
+    rm = r < R
     g = tl.arange(0, STRIP // GROUP)                                            # the groups of a strip
     c = g[:, None] * GROUP + tl.arange(0, GROUP)[None, :]                       # [groups, GROUP] the columns of a strip
-    y = 0.0
+    y = tl.zeros([ROWS], dtype=tl.float32)
     for start in tl.static_range(0, C, STRIP):
-        q = tl.load(q_ptr + r * C + start + c).to(tl.float32)
+        q = tl.load(q_ptr + r[:, None, None].to(tl.int64) * C + start + c[None], mask=rm[:, None, None], other=0)
         x = tl.load(x_ptr + start + c).to(tl.float32)
-        s = tl.load(s_ptr + (r * C + start) // GROUP + g).to(tl.float32)
-        y += tl.sum(tl.sum(q * x, axis=1) * s, axis=0)                          # multiply by the scale once per group
-    tl.store(y_ptr + r, y.to(tl.float16))
+        s = tl.load(s_ptr + (r[:, None].to(tl.int64) * C + start) // GROUP + g[None, :], mask=rm[:, None], other=0.0)
+        y += tl.sum(tl.sum(q.to(tl.float32) * x[None], axis=2) * s.to(tl.float32), axis=1)   # scale once per group
+    tl.store(y_ptr + r, y.to(tl.float16), mask=rm)
+
+
+@triton.autotune(
+    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=w, num_stages=s)
+             for bn, bk, w, s in ((16, 128, 2, 3), (32, 128, 4, 3), (64, 128, 4, 3), (32, 256, 4, 3),
+                                  (64, 64, 4, 4), (128, 64, 8, 3))],
+    key=["BM", "R", "C", "KS"],
+)
+@triton.jit(do_not_specialize=["M"])
+def int8_matmul_kernel(x_ptr, q_ptr, s_ptr, y_ptr, M, R, C: tl.constexpr, GROUP: tl.constexpr,
+                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, KS: tl.constexpr):
+    """y = x W^T for a few rows of x (M <= BM <= 64), W[r, c] = q[r, c] * s[r, c // GROUP].
+    One program = BN rows of W (= BN outputs) for all M rows of x, over KS of the C columns (program axis 1 picks
+    which KS; KS = C: all of them). Each weight tile is read from memory once, as 8 bits, turned back into fp16 in
+    registers, and multiplied on the tensor cores (tl.dot). With KS < C each piece writes its own partial sum (fp32),
+    and the next kernel adds them up: matrices with few rows (R = 1024) then still get enough programs to keep every
+    SM busy, instead of 32 programs each walking the whole row.
+    C must be a multiple of every BK in the config list (256); the caller checks. In this model C = 1024, 2048, 3584."""
+    NG: tl.constexpr = BK // GROUP
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    m = tl.arange(0, BM)
+    kk = tl.arange(0, BK)
+    g = tl.arange(0, NG)
+    j = tl.arange(0, GROUP)
+    nm = n < R
+    mm = m < M
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    qrow = q_ptr + n[:, None, None].to(tl.int64) * C + g[None, :, None] * GROUP + j[None, None, :]   # [BN, NG, GROUP]
+    srow = s_ptr + n[:, None].to(tl.int64) * (C // GROUP) + g[None, :]                               # [BN, NG]
+    k_first = tl.program_id(1) * KS
+    for k0 in range(k_first, k_first + KS, BK):
+        x = tl.load(x_ptr + m[:, None] * C + k0 + kk[None, :], mask=mm[:, None], other=0.0)
+        q = tl.load(qrow + k0, mask=nm[:, None, None], other=0)
+        s = tl.load(srow + k0 // GROUP, mask=nm[:, None], other=0.0)                                # one per group
+        w = tl.reshape(q.to(tl.float16) * s.to(tl.float16)[:, :, None], [BN, BK])     # the weights, back in fp16
+        acc += tl.dot(x, tl.trans(w))
+    yp = y_ptr + tl.program_id(1) * M * R + m[:, None] * R + n[None, :]       # piece i -> partial sum i
+    tl.store(yp, acc.to(y_ptr.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+
+
+# ---------------------------------------------------------------- attention: q/k norm + RoPE + KV cache in one kernel
+# The projection output p holds, per token: [q head 0 | gate 0 | q head 1 | gate 1 | ... | k heads | v heads].
+# One program = one row of 256 numbers (one head of one token): q and k rows get the zero-centred RMSNorm (fp32,
+# times 1 + weight) and the rotary embedding on their first RD channels, then go to fp16; q rows go to q_out
+# [B, NH, T, HD] (the layout attention reads), k and v rows go straight into the KV cache at their position.
+# This replaces ~20 small PyTorch ops per attention layer (norm, cat, transpose, casts, cache writes).
+# RoPE: out[d] = x[d] cos(f_d) - x[d + RD/2] sin(f_d) for d < RD/2, x[d] cos(f_d) + x[d - RD/2] sin(f_d) for
+# RD/2 <= d < RD, f_d = pos * inv_freq[d mod RD/2] (the same as rotate_half); the partner element is simply loaded again.
+@triton.jit
+def attn_prep_kernel(p_ptr, qw_ptr, kw_ptr, invf_ptr, pos_ptr, q_ptr, kc_ptr, vc_ptr, T, row0, cap, SP, eps,
+                     NH: tl.constexpr, KH: tl.constexpr, HD: tl.constexpr, RD: tl.constexpr, DECODE: tl.constexpr):
+    tok = tl.program_id(0)                                      # = b * T + t
+    j = tl.program_id(1)                                        # q heads, then k heads, then v heads
+    b = tok // T
+    t = tok % T
+    if DECODE:
+        at = tl.load(pos_ptr)                                   # position of the new token (on the GPU: graph-safe)
+    else:
+        at = t.to(tl.int64)
+    d = tl.arange(0, HD)
+    row = p_ptr + tok.to(tl.int64) * SP
+    if j < NH + KH:
+        if j < NH:
+            src = row + j * 2 * HD
+            w_ptr = qw_ptr
+        else:
+            src = row + 2 * NH * HD + (j - NH) * HD
+            w_ptr = kw_ptr
+        H2: tl.constexpr = RD // 2
+        ri = tl.where(d < H2, d + H2, tl.where(d < RD, d - H2, d))        # the rotation partner of each channel
+        x = tl.load(src + d).to(tl.float32)
+        xr = tl.load(src + ri).to(tl.float32)
+        inv = tl.rsqrt(tl.sum(x * x, axis=0) / HD + eps)
+        xn = x * inv * tl.load(w_ptr + d)
+        xrn = xr * inv * tl.load(w_ptr + ri)
+        f = at.to(tl.float32) * tl.load(invf_ptr + d % H2)
+        y = tl.where(d < RD, xn * tl.cos(f) + tl.where(d < H2, -xrn, xrn) * tl.sin(f), xn)
+        if j < NH:
+            tl.store(q_ptr + ((b * NH + j) * T + t).to(tl.int64) * HD + d, y.to(q_ptr.dtype.element_ty))
+        else:
+            dst = kc_ptr + (((b + row0) * KH + j - NH).to(tl.int64) * cap + at) * HD + d
+            tl.store(dst, y.to(kc_ptr.dtype.element_ty))
+    else:                                                       # v: a plain copy into the cache
+        v = tl.load(row + 2 * NH * HD + KH * HD + (j - NH - KH) * HD + d)
+        tl.store(vc_ptr + (((b + row0) * KH + j - NH - KH).to(tl.int64) * cap + at) * HD + d, v)
+
+
+@triton.jit
+def attn_gate_kernel(o_ptr, p_ptr, y_ptr, T, SP, NH: tl.constexpr, HD: tl.constexpr):
+    """y[b, t, h*HD + d] = o[b, h, t, d] * sigmoid(gate[b, t, h, d]) in fp32 -> fp16: the output gate, written in the
+    [B, T, NH*HD] layout the out projection reads (one program = one head of one token)."""
+    tok = tl.program_id(0)
+    h = tl.program_id(1)
+    b = tok // T
+    t = tok % T
+    d = tl.arange(0, HD)
+    o = tl.load(o_ptr + ((b * NH + h) * T + t).to(tl.int64) * HD + d).to(tl.float32)
+    g = tl.load(p_ptr + tok.to(tl.int64) * SP + h * 2 * HD + HD + d).to(tl.float32)
+    tl.store(y_ptr + (tok.to(tl.int64) * NH + h) * HD + d, (o * tl.sigmoid(g)).to(y_ptr.dtype.element_ty))
+
+
+# ---------------------------------------------------------------- decode attention (one new token per sequence)
+# The same math as softmax(q K^T * scale) V over the cached positions 0..pos, in the "flash-decoding" form: the cache is
+# cut into pieces of CH positions, one program per (sequence, kv head, piece) walks its piece in tiles of BN positions
+# with an online softmax (running max m, running sum l, running weighted sum acc), then a second kernel merges the
+# pieces. Each cached K and V row is read exactly once, and only up to the current position (pos is read on the GPU, so
+# the CUDA graph stays valid while it grows). The G query heads that share a kv head are done together, as the rows of
+# one tile (padded to GP = 16 rows, the smallest tile tl.dot takes).
+# (Online softmax: FlashAttention, Dao et al.; splitting the cache over programs: "Flash-Decoding", Dao et al. 2023.)
+@triton.autotune(
+    configs=[triton.Config({"BN": bn}, num_warps=w, num_stages=st)
+             for bn, w, st in ((32, 4, 2), (32, 4, 3), (64, 4, 2), (64, 8, 2), (32, 8, 3), (64, 4, 1))],
+    key=["BKH", "NSP"],
+)
+@triton.jit(do_not_specialize=["cap", "CH"])
+def attn_decode_kernel(q_ptr, k_ptr, v_ptr, pos_ptr, m_ptr, l_ptr, a_ptr, cap, CH, scale, BKH, NSP,
+                       G: tl.constexpr, GP: tl.constexpr, HD: tl.constexpr, BN: tl.constexpr):
+    bk = tl.program_id(0)                                       # = sequence * KH + kv head
+    sp = tl.program_id(1)                                       # which piece of the cache
+    pos = tl.load(pos_ptr).to(tl.int32)                         # valid positions: 0..pos
+    gq = tl.arange(0, GP)
+    d = tl.arange(0, HD)
+    q = tl.load(q_ptr + (bk * G + gq)[:, None] * HD + d[None, :], mask=(gq < G)[:, None], other=0.0)
+    q = (q.to(tl.float32) * scale).to(tl.float16)              # [GP, HD], padded rows are 0
+    m = tl.full([GP], float("-inf"), tl.float32)
+    l = tl.zeros([GP], dtype=tl.float32)
+    acc = tl.zeros([GP, HD], dtype=tl.float32)
+    base = bk.to(tl.int64) * cap * HD
+    start = sp * CH
+    end = tl.minimum(start + CH, pos + 1)                       # pieces past pos do nothing
+    for n0 in range(start, end, BN):
+        n = n0 + tl.arange(0, BN)
+        nm = n < end
+        off = base + n[:, None].to(tl.int64) * HD + d[None, :]
+        k = tl.load(k_ptr + off, mask=nm[:, None], other=0.0)                  # [BN, HD]
+        s = tl.where(nm[None, :], tl.dot(q, tl.trans(k)), float("-inf"))      # [GP, BN] scores
+        m_new = tl.maximum(m, tl.max(s, axis=1))
+        alpha = tl.exp(m - m_new)                                              # rescales what came before
+        p = tl.exp(s - m_new[:, None])
+        l = l * alpha + tl.sum(p, axis=1)
+        v = tl.load(v_ptr + off, mask=nm[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+        m = m_new
+    out = (bk * tl.num_programs(1) + sp) * G + gq                # only the G real rows (the rest is padding)
+    tl.store(m_ptr + out, m, mask=gq < G)
+    tl.store(l_ptr + out, l, mask=gq < G)
+    tl.store(a_ptr + out[:, None].to(tl.int64) * HD + d[None, :], acc, mask=(gq < G)[:, None])
+
+
+@triton.jit
+def attn_merge_kernel(m_ptr, l_ptr, a_ptr, o_ptr, NSP, G: tl.constexpr, HD: tl.constexpr, SP: tl.constexpr):
+    """o = sum_i e^(m_i - M) acc_i / sum_i e^(m_i - M) l_i over the pieces i (M = max m_i). One program = one head."""
+    pid = tl.program_id(0)                                      # = sequence * NH + head
+    bk = pid // G
+    i = tl.arange(0, SP)
+    im = i < NSP
+    row = (bk * NSP + i) * G + pid % G
+    m = tl.load(m_ptr + row, mask=im, other=float("-inf"))
+    w = tl.where(m > float("-inf"), tl.exp(m - tl.max(m, axis=0)), 0.0)       # empty pieces weigh 0
+    l = tl.load(l_ptr + row, mask=im, other=0.0)
+    d = tl.arange(0, HD)
+    a = tl.load(a_ptr + row[:, None].to(tl.int64) * HD + d[None, :], mask=im[:, None], other=0.0)
+    o = tl.sum(a * w[:, None], axis=0) / tl.sum(l * w, axis=0)
+    tl.store(o_ptr + pid.to(tl.int64) * HD + d, o.to(o_ptr.dtype.element_ty))
+
+
+def attn_decode(q, K, V, pos, scale):
+    """q [B, NH, 1, HD] fp16, K/V caches [B, KH, cap, HD] fp16, pos [1] (valid positions 0..pos) -> [B, NH, 1, HD]."""
+    B, KH, cap, HD = K.shape
+    NH = q.shape[1]
+    G = NH // KH
+    nsp = max(1, min(32, triton.cdiv(4 * SMS, B * KH), triton.cdiv(cap, 64)))   # enough programs for every SM
+    CH = triton.cdiv(triton.cdiv(cap, nsp), 64) * 64             # positions per piece (a multiple of every BN tried)
+    nsp = triton.cdiv(cap, CH)
+    m = torch.empty(B * KH * nsp * G, device=q.device, dtype=torch.float32)
+    l = torch.empty_like(m)
+    a = torch.empty(B * KH * nsp * G, HD, device=q.device, dtype=torch.float32)
+    attn_decode_kernel[(B * KH, nsp)](q, K, V, pos, m, l, a, cap, CH, scale, B * KH, nsp, G=G, GP=16, HD=HD)
+    o = torch.empty(B, NH, 1, HD, device=q.device, dtype=q.dtype)
+    attn_merge_kernel[(B * NH,)](m, l, a, o, nsp, G=G, HD=HD, SP=max(2, triton.next_power_of_2(nsp)), num_warps=4)
+    return o
 
 
 class Linear:
-    """y = x W^T. Keeps W in fp16 (for matmuls) and in 8 bits (for one vector at a time).
+    """y = x W^T. Keeps W in fp16 (for matmuls) and in 8 bits (for a few vectors at a time, see point 5 at the top).
     8 bits: every 32 neighbouring weights share one scale = their biggest absolute value / 127, and each weight is stored
     as the nearest whole number of scales, -127..127. (The common per-group scheme, as in llama.cpp's Q8_0.)"""
 
@@ -87,22 +291,38 @@ class Linear:
             self.s[i:i + 16384] = s[..., 0]
             self.q[i:i + 16384] = (w / s.float()).round().clamp(-127, 127).to(torch.int8).view(-1, C)
 
-    def __call__(self, x):
+    def __call__(self, x, partial=False):
+        """partial=True: the caller (add_rmsnorm) can take a split matmul's partial sums, [S, ..., R] fp32."""
         R, C = self.W.shape
-        if x.numel() != C:
-            return F.linear(x, self.W)
-        y = torch.empty(*x.shape[:-1], R, device=x.device, dtype=FP16)
-        int8_matvec_kernel[(R,)](x, self.q, self.s, y, C=C, STRIP=512, GROUP=GROUP, num_warps=1)
-        return y
+        M = x.numel() // C                                        # number of vectors
+        if M == 1:
+            y = torch.empty(*x.shape[:-1], R, device=x.device, dtype=FP16)
+            int8_matvec_kernel[lambda meta: (triton.cdiv(R, meta["ROWS"]),)](x, self.q, self.s, y, R, C=C, STRIP=512,
+                                                                              GROUP=GROUP)
+            return y
+        if M <= SMALL_M and TENSOR_CORES and C % 256 == 0:
+            # a few vectors (decode with batch <= 64): the time still goes into reading the weights, so read 8 bits
+            BM = max(16, triton.next_power_of_2(M))               # tl.dot needs tiles of at least 16 rows
+            split = C // 512 if partial and R <= 2048 else 1      # few rows: split the columns, see the kernel
+            if split > 1:
+                y = torch.empty(split, *x.shape[:-1], R, device=x.device, dtype=torch.float32)
+            else:
+                y = torch.empty(*x.shape[:-1], R, device=x.device, dtype=FP16)
+            grid = lambda meta: (triton.cdiv(R, meta["BN"]), split)
+            int8_matmul_kernel[grid](x.contiguous(), self.q, self.s, y, M, R, C=C, GROUP=GROUP, BM=BM, KS=C // split)
+            return y
+        return F.linear(x, self.W)
 
 
 def add_rmsnorm(h, x, w, eps):
-    """h [B,T,D] fp32 (updated in place if x is given), x [B,T,D] fp16 or None, w [D] fp32 -> y [B,T,D] fp16."""
+    """h [B,T,D] fp32 (updated in place if x is given), x [B,T,D] or [S,B,T,D] (partial sums) or None, w [D] fp32
+    -> y [B,T,D] fp16."""
     N, D = h.shape[0] * h.shape[1], h.shape[2]
     y = torch.empty(h.shape, device=h.device, dtype=FP16)
     rows = 1 if N < 256 else 4
+    S = x.shape[0] if x is not None and x.dim() == 4 else 1         # partial sums of a split matmul
     add_rmsnorm_kernel[(triton.cdiv(N, rows),)](h, y if x is None else x, w, y, N, eps,
-                                                D=D, ROWS=rows, ADD=x is not None, num_warps=4)
+                                                D=D, ROWS=rows, ADD=x is not None, S=S, num_warps=4)
     return y
 
 
@@ -116,21 +336,6 @@ def silu_mul(gu):
     return y
 
 
-# ---------------------------------------------------------------- small helpers
-def norm32(x, w, eps):
-    """Zero-centred RMSNorm in fp32 (w is already 1 + weight)."""
-    x = x.float()
-    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * w
-
-
-def rope(x, cos, sin):
-    """Rotary embedding on the first cos.shape[-1] channels of x [..., T, head_dim]."""
-    rd = cos.shape[-1]
-    r, rest = x[..., :rd], x[..., rd:]
-    a, b = r.chunk(2, dim=-1)
-    return torch.cat((r * cos + torch.cat((-b, a), dim=-1) * sin, rest), dim=-1)
-
-
 class DecodeState:
     """Everything that lives between calls for one batch, at fixed addresses (that is what the graph records)."""
 
@@ -138,9 +343,8 @@ class DecodeState:
         self.B, self.cap = B, cap
         self.ids = torch.zeros(B, dtype=torch.int64, device=dev)
         self.pos = torch.zeros(1, dtype=torch.int64, device=dev)            # position of the next token, on the GPU
-        self.slots = torch.arange(cap, device=dev)
         self.conv = {i: torch.empty(B, d.conv_dim, d.conv_k, device=dev, dtype=FP16) for i in d.gdn_layers}
-        self.ssm = {i: torch.empty(B, d.lin_heads, d.lin_dk, d.lin_dv, device=dev) for i in d.gdn_layers}
+        self.ssm = {i: torch.empty(B, d.lin_heads, d.lin_dk, d.lin_dv, device=dev, dtype=SSM_DTYPE) for i in d.gdn_layers}
         self.k = {i: torch.zeros(B, d.n_kv_heads, cap, d.head_dim, device=dev, dtype=FP16) for i in d.attn_layers}
         self.v = {i: torch.zeros_like(self.k[i]) for i in d.attn_layers}    # zeros, not empty: weight 0 * NaN garbage = NaN
         self.warm = False                # has one eager step run? (compiles and autotunes the Triton kernels)
@@ -194,62 +398,56 @@ class FastBackbone:
         d = self.d
         T = ids.shape[1]
         h = F.embedding(ids, self.head.W).float()                            # the fp32 residual stream
-        pos = st.pos if decode else torch.arange(T, device=self.dev)
-        f = pos.float()[:, None] * self.inv_freq[None]
-        f = torch.cat((f, f), dim=-1)
-        cos, sin = f.cos(), f.sin()
         x = None                                                            # output of the previous block, not yet added
         for i, L in enumerate(self.layers):
             y = add_rmsnorm(h, x, L["in_norm"], d.eps)
-            x = (self._gdn if L["gdn"] else self._attn)(i, L, y, st, rows, cos, sin, decode)
+            x = (self._gdn if L["gdn"] else self._attn)(i, L, y, st, rows, decode)
             y = add_rmsnorm(h, x, L["post_norm"], d.eps)
-            x = L["down"](silu_mul(L["gate_up"](y)))
+            x = L["down"](silu_mul(L["gate_up"](y)), partial=True)
         if T > 1:
-            h, x = h[:, -1:].contiguous(), x[:, -1:].contiguous()           # only the last position needs logits
+            h, x = h[:, -1:].contiguous(), x[..., -1:, :].contiguous()      # only the last position needs logits
         return self.head(add_rmsnorm(h, x, self.final_norm, d.eps)[:, 0])
 
-    def _gdn(self, i, L, x, st, rows, cos, sin, decode):
+    def _gdn(self, i, L, x, st, rows, decode):
         d, s = self.d, self.s
         B, T, _ = x.shape
+        # qkv, z, b, a are column slices (views) of one matmul output: the kernels read them in place, no copies
         qkv, z, b, a = L["inp"](x).split(self.gdn_split, dim=-1)
-        qkv, z, b, a = (t.contiguous() for t in (qkv, z, b, a))             # the kernels take contiguous tensors
         if decode:
             qkv = s.conv1d_decode(qkv[:, 0], st.conv[i], L["conv_w"])
             o = s.gdn_decode(qkv, a[:, 0], b[:, 0], L["A_log"], L["dt_bias"], st.ssm[i])
         else:
-            qkv, conv = s.conv1d_prefill(qkv, L["conv_w"])
-            o, ssm = s.gdn_prefill(qkv, a, b, L["A_log"], L["dt_bias"])
-            st.conv[i][rows].copy_(conv)
-            st.ssm[i][rows].copy_(ssm)
-        y = s.gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
-        return L["out"](y.view(B, T, -1))
+            # the final conv and delta-rule states are written straight into the decode buffers
+            qkv, _ = s.conv1d_prefill(qkv, L["conv_w"], state=st.conv[i][rows])
+            o, _ = s.gdn_prefill(qkv, a, b, L["A_log"], L["dt_bias"], state=st.ssm[i][rows])
+        y = s.gated_rmsnorm(o.reshape(-1, d.lin_dv), z, L["norm_w"], d.eps)    # z: [B, T, H*D] slice, read in place
+        return L["out"](y.view(B, T, -1), partial=True)
 
-    def _attn(self, i, L, x, st, rows, cos, sin, decode):
+    def _attn(self, i, L, x, st, rows, decode):
         d = self.d
         B, T, _ = x.shape
         nh, kh, hd = d.n_heads, d.n_kv_heads, d.head_dim
-        qg, k, v = L["inp"](x).split([2 * nh * hd, kh * hd, kh * hd], dim=-1)
-        q, gate = qg.reshape(B, T, nh, 2 * hd).chunk(2, dim=-1)
-        q = rope(norm32(q, L["q_norm"], d.eps).transpose(1, 2), cos, sin).to(FP16)                          # [B,nh,T,hd]
-        k = rope(norm32(k.reshape(B, T, kh, hd), L["k_norm"], d.eps).transpose(1, 2), cos, sin).to(FP16)    # [B,kh,T,hd]
-        v = v.reshape(B, T, kh, hd).transpose(1, 2)
-        g = nh // kh                                                        # query heads that share one k/v head
+        p = L["inp"](x)                                                     # [B, T, q|gate per head, k, v]
+        K, V = st.k[i], st.v[i]
+        r0 = 0 if decode else rows.start                                    # this slice's first sequence in the cache
+        q = torch.empty(B, nh, T, hd, device=x.device, dtype=FP16)
+        # q/k norm + RoPE; q -> q, k and v -> the cache (at position st.pos in decode, 0..T-1 in prefill)
+        attn_prep_kernel[(B * T, nh + 2 * kh)](p, L["q_norm"], L["k_norm"], self.inv_freq, st.pos, q, K, V, T, r0,
+                                               st.cap, p.shape[-1], d.eps, NH=nh, KH=kh, HD=hd, RD=d.rotary_dim,
+                                               DECODE=decode, num_warps=2)
         if decode:
-            K, V = st.k[i], st.v[i]
-            K.index_copy_(2, st.pos, k)                                     # write at the GPU-side position
-            V.index_copy_(2, st.pos, v)
-            # the whole cache takes part and unwritten places are masked: fixed shapes, as a graph needs
-            s = torch.matmul(q.reshape(B, kh, g, hd) * hd ** -0.5, K.transpose(-1, -2)).float()             # [B,kh,g,cap]
-            p = s.masked_fill(st.slots > st.pos, float("-inf")).softmax(-1).to(FP16)
-            o = torch.matmul(p, V).reshape(B, nh, 1, hd)
+            o = attn_decode(q, K, V, st.pos, hd ** -0.5)                                                    # [B,nh,1,hd]
         else:
-            st.k[i][rows, :, :T] = k
-            st.v[i][rows, :, :T] = v
-            # repeat k/v per query head ourselves: with enable_gqa a T4 only has SDPA's slow "math" path
-            k, v = (t[:, :, None].expand(B, kh, g, T, hd).reshape(B, nh, T, hd) for t in (k, v))
-            o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=hd ** -0.5)
-        o = o.transpose(1, 2) * torch.sigmoid(gate.float()).to(FP16)
-        return L["out"](o.reshape(B, T, -1))
+            k, v = K[r0:r0 + B, :, :T], V[r0:r0 + B, :, :T]                 # views of the cache
+            if TENSOR_CORES:   # sm_80+: flash attention shares each k/v head between its g query heads itself
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=hd ** -0.5, enable_gqa=True)
+            else:              # T4: enable_gqa would mean SDPA's slow "math" path, so repeat k/v per query head here
+                g = nh // kh
+                k, v = (t[:, :, None].expand(B, kh, g, T, hd).reshape(B, nh, T, hd) for t in (k, v))
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=hd ** -0.5)
+        y = torch.empty(B, T, nh * hd, device=x.device, dtype=FP16)
+        attn_gate_kernel[(B * T, nh)](o.contiguous(), p, y, T, p.shape[-1], NH=nh, HD=hd, num_warps=2)
+        return L["out"](y, partial=True)
 
     # ------------------------------------------------------------ interface
     @torch.no_grad()
