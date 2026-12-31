@@ -22,6 +22,9 @@ What is different from the organizers' pipeline (gdnbench/model.py); the math is
      L2 cache (measured on Ada: 8 x 4096 prefill 15% faster than with 16384-token slices).
   8. Decode attention is one Triton kernel pair (flash-decoding, see attn_decode): it reads each cached K/V row once,
      only up to the current position, and on sm_80+ prefill attention lets flash attention share k/v heads itself.
+  9. Decode keeps the delta-rule state as a checkpoint plus a replay buffer of the last tokens' inputs (ReplaySSM,
+     see gdn_replay_kernel): from batch REPLAY_MIN_B on, the state is read every step but written back only every
+     REPLAY tokens (measured on an L40S: decode 8% faster at batch 32 and 64).
 """
 import torch
 import torch.nn.functional as F
@@ -34,6 +37,8 @@ CAP_STEP = 64                   # KV-cache length is rounded up to a multiple of
 GROUP = 32                      # 8-bit weights: this many neighbouring weights of a row share one scale
 SSM_DTYPE = torch.float16       # type of the delta-rule state kept between decode steps (point 6 above)
 SMALL_M = 64                    # up to this many vectors per matmul use the 8-bit weights (with tensor cores)
+REPLAY = 16                     # decode: the delta-rule state is written back once every REPLAY tokens (see point 9)
+REPLAY_MIN_B = 8                # ... from this batch size on (batch 1 measured 1% slower with it: the state is tiny there)
 TENSOR_CORES = torch.cuda.get_device_capability()[0] >= 8   # Triton's tl.dot uses tensor cores from Ampere (sm_80) on
 SMS = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count   # read only, to size grids
 
@@ -286,6 +291,81 @@ def attn_decode(q, K, V, pos, scale):
     return o
 
 
+# ---------------------------------------------------------------- decode delta rule with a replay buffer (ReplaySSM)
+# ReplaySSM (Liou, Nover, Naik, Skliar, Shovkun, Shahaf, Dao, "ReplaySSM: Cache SSM Inputs, Not State", arXiv
+# 2610.13778, 2026): a decode step must read the whole 128x128 state of every head, but it need not write it back.
+# Keep a checkpoint S0 and, for the n tokens since, their (u_j, k_j, g_j) with u_j = beta_j (v_j - S_j^T k_j). Then
+#   S_n = e^(g_0 + .. + g_(n-1)) S0  +  sum_j e^(g_(j+1) + .. + g_(n-1)) k_j u_j^T
+# is rebuilt on-chip (one small matmul over the buffer), the new token is processed exactly as in gdn_decode, and only
+# its (u, k, g) is appended: the state goes back to memory once every REPLAY tokens (when the buffer is full), which
+# roughly halves the state's memory traffic. The checkpoint is rounded to 16 bits only at those write-backs, instead of
+# at every step. The buffer fill n lives on the GPU (nbuf), so the CUDA graph replays it unchanged.
+# (The kernel, its layout and the in-graph counter are ours; the method is the paper's.)
+@triton.autotune(
+    configs=[triton.Config({"BV": bv}, num_warps=w) for bv, w in ((16, 2), (32, 2), (32, 4), (64, 4), (64, 8))],
+    key=["NBH"],
+    restore_value=["s0_ptr", "ru_ptr", "rk_ptr", "rg_ptr"],   # autotune trial runs write these: undo them
+)
+@triton.jit
+def gdn_replay_kernel(qkv_ptr, a_ptr, b_ptr, alog_ptr, dtb_ptr, s0_ptr, ru_ptr, rk_ptr, rg_ptr, n_ptr, o_ptr,
+                      SA, NBH, scale, H: tl.constexpr, D: tl.constexpr, L: tl.constexpr, BV: tl.constexpr):
+    bh = tl.program_id(0)                                    # = seq * H + head
+    seq = bh // H
+    h = bh % H
+    kk = tl.arange(0, D)                                     # key dims (rows of S)
+    vv = tl.program_id(1) * BV + tl.arange(0, BV)            # my value dims (columns of S)
+    jj = tl.arange(0, L)                                     # buffer slots
+    n = tl.load(n_ptr)                                       # tokens in the buffer: 0..L-1
+    row = qkv_ptr + seq.to(tl.int64) * 3 * H * D
+    q = tl.load(row + h * D + kk).to(tl.float32)
+    k = tl.load(row + H * D + h * D + kk).to(tl.float32)
+    v = tl.load(row + 2 * H * D + h * D + vv).to(tl.float32)
+    q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6) * scale  # l2norm(q) / sqrt(D)
+    k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)          # l2norm(k)
+    x = tl.load(a_ptr + seq * SA + h).to(tl.float32) + tl.load(dtb_ptr + h)
+    g = -tl.exp(tl.load(alog_ptr + h)) * tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+    beta = tl.sigmoid(tl.load(b_ptr + seq * SA + h).to(tl.float32))
+    # rebuild S_n on my columns from the checkpoint and the buffer
+    jm = jj < n
+    bb = bh.to(tl.int64) * L                                 # this head's first buffer slot
+    G = tl.load(rg_ptr + bb + jj, mask=jm, other=0.0)        # g_j
+    gsum = tl.sum(G, axis=0)
+    cj = tl.where(jm, tl.exp(gsum - tl.cumsum(G, axis=0)), 0.0)          # e^(g_(j+1) + .. + g_(n-1))
+    Kb = tl.load(rk_ptr + (bb + jj)[:, None] * D + kk[None, :], mask=jm[:, None], other=0.0).to(tl.float32)
+    Ub = tl.load(ru_ptr + (bb + jj)[:, None] * D + vv[None, :], mask=jm[:, None], other=0.0).to(tl.float32)
+    sp = s0_ptr + bh.to(tl.int64) * D * D + kk[:, None] * D + vv[None, :]
+    S = tl.load(sp).to(tl.float32) * tl.exp(gsum) + tl.dot(tl.trans(Kb * cj[:, None]), Ub, input_precision="ieee")
+    # the new token, exactly as in gdn_decode
+    S = S * tl.exp(g)
+    kv = tl.sum(S * k[:, None], axis=0)                      # (S^T k)[v]
+    sq = tl.sum(S * q[:, None], axis=0)                      # (S^T q)[v]
+    delta = (v - kv) * beta                                  # = this token's u
+    o = sq + tl.sum(k * q, axis=0) * delta
+    if n == L - 1:                                           # buffer full: write the state back, start a new buffer
+        tl.debug_barrier()                                   # every read of the old checkpoint is done
+        tl.store(sp, (S + k[:, None] * delta[None, :]).to(s0_ptr.dtype.element_ty))
+    else:                                                    # append (u, k, g) to the buffer
+        tl.store(ru_ptr + (bb + n) * D + vv, delta.to(ru_ptr.dtype.element_ty))
+        if tl.program_id(1) == 0:                            # k and g are the same for all column blocks
+            tl.store(rk_ptr + (bb + n) * D + kk, k.to(rk_ptr.dtype.element_ty))
+            tl.store(rg_ptr + bb + n, g)
+    tl.store(o_ptr + bh.to(tl.int64) * D + vv, o.to(o_ptr.dtype.element_ty))
+
+
+def gdn_replay(qkv, a, b, A_log, dt_bias, s0, ru, rk, rg, nbuf):
+    """One decode step of the delta rule with the replay buffer. qkv [B, 3HD] (after the conv), a/b [B, H] (rows may
+    be further apart than H), s0 [B,H,D,D] checkpoint, ru/rk [B,H,REPLAY,D], rg [B,H,REPLAY], nbuf [1] -> o [B,H,D].
+    The caller advances nbuf (mod REPLAY) once per step, after all layers."""
+    B = qkv.shape[0]
+    H = A_log.numel()
+    D = qkv.shape[1] // (3 * H)
+    o = torch.empty(B, H, D, device=qkv.device, dtype=qkv.dtype)
+    grid = lambda meta: (B * H, D // meta["BV"])
+    gdn_replay_kernel[grid](qkv, a, b, A_log, dt_bias, s0, ru, rk, rg, nbuf, o, a.stride(0), B * H, D ** -0.5,
+                            H=H, D=D, L=REPLAY)
+    return o
+
+
 class Linear:
     """y = x W^T. Keeps W in fp16 (for matmuls) and in 8 bits (for a few vectors at a time, see point 5 at the top).
     8 bits: every 32 neighbouring weights share one scale = their biggest absolute value / 127, and each weight is stored
@@ -359,6 +439,11 @@ class DecodeState:
         self.pos = torch.zeros(1, dtype=torch.int64, device=dev)            # position of the next token, on the GPU
         self.conv = {i: torch.empty(B, d.conv_dim, d.conv_k, device=dev, dtype=FP16) for i in d.gdn_layers}
         self.ssm = {i: torch.empty(B, d.lin_heads, d.lin_dk, d.lin_dv, device=dev, dtype=SSM_DTYPE) for i in d.gdn_layers}
+        # replay buffer of the decode delta rule (point 9): u, k and g of the tokens since the last state write-back
+        self.nbuf = torch.zeros(1, dtype=torch.int32, device=dev)                # tokens in it, on the GPU
+        self.ru = {i: torch.zeros(B, d.lin_heads, REPLAY, d.lin_dv, device=dev, dtype=FP16) for i in d.gdn_layers}
+        self.rk = {i: torch.zeros(B, d.lin_heads, REPLAY, d.lin_dk, device=dev, dtype=FP16) for i in d.gdn_layers}
+        self.rg = {i: torch.zeros(B, d.lin_heads, REPLAY, device=dev, dtype=torch.float32) for i in d.gdn_layers}
         self.k = {i: torch.zeros(B, d.n_kv_heads, cap, d.head_dim, device=dev, dtype=FP16) for i in d.attn_layers}
         self.v = {i: torch.zeros_like(self.k[i]) for i in d.attn_layers}    # zeros, not empty: weight 0 * NaN garbage = NaN
         self.warm = False                # has one eager step run? (compiles and autotunes the Triton kernels)
@@ -429,7 +514,11 @@ class FastBackbone:
         qkv, z, b, a = L["inp"](x).split(self.gdn_split, dim=-1)
         if decode:
             qkv = s.conv1d_decode(qkv[:, 0], st.conv[i], L["conv_w"])
-            o = s.gdn_decode(qkv, a[:, 0], b[:, 0], L["A_log"], L["dt_bias"], st.ssm[i])
+            if B >= REPLAY_MIN_B:     # big batch: the state's traffic matters, write it back only every REPLAY steps
+                o = gdn_replay(qkv, a[:, 0], b[:, 0], L["A_log"], L["dt_bias"], st.ssm[i], st.ru[i], st.rk[i],
+                               st.rg[i], st.nbuf)
+            else:                     # small batch: the plain kernel, state read and written every step
+                o = s.gdn_decode(qkv, a[:, 0], b[:, 0], L["A_log"], L["dt_bias"], st.ssm[i])
         else:
             # the final conv and delta-rule states are written straight into the decode buffers
             qkv, _ = s.conv1d_prefill(qkv, L["conv_w"], state=st.conv[i][rows])
@@ -473,6 +562,7 @@ class FastBackbone:
             self.st = DecodeState(B, cap, self.d, self.dev)
         st = self.st
         st.pos.fill_(T)
+        st.nbuf.zero_()                                                     # the prefill state is the checkpoint
         n = max(1, PREFILL_TOKENS // T)                                     # sequences per slice
         out = [self._forward(input_ids[i:i + n], st, slice(i, min(i + n, B)), False) for i in range(0, B, n)]
         return out[0] if len(out) == 1 else torch.cat(out)
@@ -498,4 +588,5 @@ class FastBackbone:
     def _step(self, st):
         logits = self._forward(st.ids[:, None], st, slice(None), True)
         st.pos.add_(1)
+        st.nbuf.add_(1).remainder_(REPLAY)                                  # every layer appended (or wrote back)
         return logits

@@ -354,23 +354,28 @@ def gdn_prefill_prep_kernel(qkv_ptr, tinv_ptr, rk_ptr, beta_ptr, gc_ptr,
     configs=[triton.Config({"BV": bv}, num_warps=w, num_stages=st)
              for bv, w, st in ((16, 4, 1), (16, 8, 1), (32, 2, 1), (32, 4, 1), (32, 8, 1), (64, 4, 1),
                                (16, 4, 2), (32, 4, 2), (16, 8, 2))],
-    key=["batch_bucket", "len_bucket"],   # two buckets: B decides how many programs run at once, T how long each one is
+    key=["batch_bucket", "len_bucket", "FUSED"],  # B decides how many programs run at once, T how long each one is
 )
 @triton.jit(do_not_specialize=["T", "n_chunks", "batch_bucket", "len_bucket"])
-def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, w_ptr, u_ptr, attn_ptr, cd_ptr, o_ptr, state_ptr,
-                            T, n_chunks, batch_bucket, len_bucket,
-                            H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, beta_ptr, tinv_ptr, w_ptr, u_ptr, attn_ptr, cd_ptr, o_ptr,
+                            state_ptr, T, n_chunks, batch_bucket, len_bucket,
+                            H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr,
+                            FUSED: tl.constexpr):
     # The state is kept as two halves of D/2 key rows (S1 = rows 0..63, S2 = rows 64..127) and w, q, k are loaded
     # in matching halves: every matmul then works on [BT, 64] tiles instead of [BT, 128] (far fewer spills).
     # The NV programs of one (sequence, head) read the same w, q, k: give them neighbouring program ids, so they run
     # at the same time and the second reader finds the data in the L2 cache.
+    # FUSED: w = Tinv (beta k e^gc) and u = Tinv (beta v) are made here from Tinv and the k, v this loop loads anyway,
+    # instead of being written by the prep kernel and read back: with many sequences at once the scan waits on memory,
+    # and this removes the prep kernel's reads and writes and the scan's reads of w and u. (With few sequences the
+    # loop's own length decides, so the extra matmuls there would cost time: the caller picks.)
     NV: tl.constexpr = D // BV
     pid = tl.program_id(0)
     bh = pid // NV
     seq = bh // H
     h = bh % H
     D2: tl.constexpr = D // 2
-    DT: tl.constexpr = w_ptr.dtype.element_ty
+    DT: tl.constexpr = qkv_ptr.dtype.element_ty
     kk = tl.arange(0, D2)
     rr = tl.arange(0, BT)
     vv = (pid % NV) * BV + tl.arange(0, BV)
@@ -379,7 +384,6 @@ def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, w_ptr, u_ptr, attn_
     for c in range(0, n_chunks):
         base = (bh.to(tl.int64) * n_chunks + c) * BT
         rd = (base + rr[:, None]) * D
-        u = tl.load(u_ptr + rd + vv[None, :]).to(tl.float32)            # [BT, BV] (stored in 16 bits)
         attn = tl.load(attn_ptr + (base + rr[:, None]) * BT + rr[None, :])   # [BT, BT]
         cd = tl.load(cd_ptr + bh.to(tl.int64) * n_chunks + c)
         # qd = l2norm(q)/sqrt(D) * e^gc and kd = l2norm(k) * e^(gc_last - gc), made here from the raw q and k:
@@ -392,9 +396,22 @@ def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, w_ptr, u_ptr, attn_
         rowp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D) + h * D + kk[None, :]
         S1h = S1.to(DT)                                        # matmul inputs only; S stays fp32
         S2h = S2.to(DT)
+        k1r = tl.load(rowp + H * D, mask=tm, other=0.0).to(tl.float32)        # raw k, two halves of D/2 columns
+        k2r = tl.load(rowp + H * D + D2, mask=tm, other=0.0).to(tl.float32)
+        if FUSED:
+            Tm = tl.load(tinv_ptr + (base + rr[:, None]) * BT + rr[None, :])  # [BT, BT] fp32
+            beta = tl.load(beta_ptr + base + rr)
+            sw = tl.load(rk_ptr + base + rr) * beta * tl.exp(gc)             # l2norm(k) * beta * e^gc, per row
+            w1 = tl.dot(Tm, k1r * sw[:, None], input_precision="tf32").to(DT)
+            w2 = tl.dot(Tm, k2r * sw[:, None], input_precision="tf32").to(DT)
+            vp = qkv_ptr + (seq.to(tl.int64) * T + t[:, None]) * (3 * H * D) + 2 * H * D + h * D + vv[None, :]
+            v = tl.load(vp, mask=tm, other=0.0).to(tl.float32)
+            u = tl.dot(Tm, v * beta[:, None], input_precision="tf32").to(DT).to(tl.float32)   # rounded as stored
+        else:
+            u = tl.load(u_ptr + rd + vv[None, :]).to(tl.float32)        # [BT, BV] (stored in 16 bits)
+            w1 = tl.load(w_ptr + rd + kk[None, :])
+            w2 = tl.load(w_ptr + rd + D2 + kk[None, :])
         # vn = u - w S   (new values the state doesn't predict)
-        w1 = tl.load(w_ptr + rd + kk[None, :])
-        w2 = tl.load(w_ptr + rd + D2 + kk[None, :])
         vn = u - tl.dot(w1, S1h) - tl.dot(w2, S2h)
         vnh = vn.to(DT)
         # o = qd S + attn vn
@@ -402,8 +419,8 @@ def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, w_ptr, u_ptr, attn_
         q2 = (tl.load(rowp + D2, mask=tm, other=0.0).to(tl.float32) * sq[:, None]).to(DT)
         o = tl.dot(q1, S1h) + tl.dot(q2, S2h) + tl.dot(attn, vnh)
         # S = cd S + kd^T vn
-        k1 = (tl.load(rowp + H * D, mask=tm, other=0.0).to(tl.float32) * sk[:, None]).to(DT)
-        k2 = (tl.load(rowp + H * D + D2, mask=tm, other=0.0).to(tl.float32) * sk[:, None]).to(DT)
+        k1 = (k1r * sk[:, None]).to(DT)
+        k2 = (k2r * sk[:, None]).to(DT)
         S1 = S1 * cd + tl.dot(tl.trans(k1), vnh)
         S2 = S2 * cd + tl.dot(tl.trans(k2), vnh)
         optr = o_ptr + ((seq.to(tl.int64) * T + t[:, None]) * H + h) * D + vv[None, :]
@@ -413,7 +430,13 @@ def gdn_prefill_scan_kernel(qkv_ptr, rq_ptr, rk_ptr, gc_ptr, w_ptr, u_ptr, attn_
     tl.store(sbase + D2 * D, S2.to(state_ptr.dtype.element_ty))
 
 
-def _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state):
+# Fused scan (see the scan kernel) for 2+ sequences. Measured on an L40S (Ada): with one sequence the chain of chunks
+# decides and fused is 0.8-0.9x; from two sequences on the scan waits on memory, and fused is 1.0-1.5x (64 x 512: 1.48x).
+# An L4 has 2.9x less memory bandwidth for 3x less compute, so it is at least as memory-bound: the same choice holds.
+FUSE_MIN_SEQ_HEADS = 32
+
+
+def _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state, fused=None):
     B, T, C = qkv.shape
     H = A_log.numel()
     D = C // (3 * H)
@@ -422,21 +445,26 @@ def _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state):
     scale = D ** -0.5
     dev = qkv.device
     rows = B * H * n_chunks * BT
-    w = torch.empty(rows, D, device=dev, dtype=qkv.dtype)          # scratch, per chunk
-    u = torch.empty(rows, D, device=dev, dtype=qkv.dtype)
+    if fused is None:
+        fused = B * H >= FUSE_MIN_SEQ_HEADS
     attn = torch.empty(rows, BT, device=dev, dtype=qkv.dtype)
     tinv = torch.empty(rows, BT, device=dev, dtype=torch.float32)
     rq, rk, beta, gc = (torch.empty(rows, device=dev, dtype=torch.float32) for _ in range(4))
     cd = torch.empty(B * H * n_chunks, device=dev, dtype=torch.float32)
     gdn_prefill_inv_kernel[(n_chunks, B * H)](qkv, a, b, A_log, dt_bias, tinv, attn, rq, rk, beta, gc, cd,
                                               T, SA, n_chunks, _bucket(B * T), scale, H=H, D=D, BT=BT, HB=BT // 2, BDK=32)
-    prep_grid = lambda meta: (n_chunks * B * H * (D // meta["BD"]),)
-    gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rk, beta, gc, w, u, T, n_chunks, _bucket(B * T),
-                                       H=H, D=D, BT=BT)
+    if fused:
+        w = u = tinv                                               # not read (the scan makes w and u itself)
+    else:
+        w = torch.empty(rows, D, device=dev, dtype=qkv.dtype)      # scratch, per chunk
+        u = torch.empty(rows, D, device=dev, dtype=qkv.dtype)
+        prep_grid = lambda meta: (n_chunks * B * H * (D // meta["BD"]),)
+        gdn_prefill_prep_kernel[prep_grid](qkv, tinv, rk, beta, gc, w, u, T, n_chunks, _bucket(B * T),
+                                           H=H, D=D, BT=BT)
     o = torch.empty(B, T, H, D, device=dev, dtype=qkv.dtype)
     grid = lambda meta: (B * H * (D // meta["BV"]),)
-    gdn_prefill_scan_kernel[grid](qkv, rq, rk, gc, w, u, attn, cd, o, state, T, n_chunks, _bucket(B), _bucket(T),
-                                  H=H, D=D, BT=BT)
+    gdn_prefill_scan_kernel[grid](qkv, rq, rk, gc, beta, tinv, w, u, attn, cd, o, state, T, n_chunks, _bucket(B),
+                                  _bucket(T), H=H, D=D, BT=BT, FUSED=fused)
     return o, state
 
 
@@ -559,9 +587,40 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias, state=None):
     if state is None:
         state = torch.empty(B, H, C // (3 * H), C // (3 * H), device=qkv.device, dtype=torch.float32)
     triton_has_tensor_cores = torch.cuda.get_device_capability(qkv.device)[0] >= 8
-    prefill = _prefill_chunked if triton_has_tensor_cores else _prefill_steps
-    o, _ = prefill(qkv, a, b, A_log, dt_bias, SA, state)
+    if not triton_has_tensor_cores:
+        o, _ = _prefill_steps(qkv, a, b, A_log, dt_bias, SA, state)
+        return o, state
+    fused = _pick_fused(qkv, a, b, A_log, dt_bias, SA, state)
+    o, _ = _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state, fused=fused)
     return o, state
+
+
+# Fused scan or prep + scan: which is faster depends on the GPU's balance of memory bandwidth and compute, not only on
+# the shape (on an L40S one sequence prefers prep + scan; on a GPU with less bandwidth per SM, such as an L4, it may
+# not). So, like Triton's autotuner, the first call of each size bucket times both on this GPU and remembers the faster
+# one. What is remembered is a choice of algorithm per size bucket, never a result: every call computes everything.
+_FUSED_CHOICE = {}
+
+
+def _pick_fused(qkv, a, b, A_log, dt_bias, SA, state):
+    B, T, _ = qkv.shape
+    H = A_log.numel()
+    if B * T < 2048:                                         # small: no measurable difference, use the simple rule
+        return B * H >= FUSE_MIN_SEQ_HEADS
+    key = (qkv.device.index, _bucket(B), _bucket(T))
+    if key not in _FUSED_CHOICE:
+        times = {}
+        for fused in (False, True):
+            _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state, fused=fused)      # compile + autotune first
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(3):
+                _prefill_chunked(qkv, a, b, A_log, dt_bias, SA, state, fused=fused)
+            end.record()
+            end.synchronize()
+            times[fused] = start.elapsed_time(end)
+        _FUSED_CHOICE[key] = times[True] < times[False]
+    return _FUSED_CHOICE[key]
 
 
 # One program = one (sequence, head) pair and BV columns (value dims) of its 128x128 fp32 state S[k, v].
