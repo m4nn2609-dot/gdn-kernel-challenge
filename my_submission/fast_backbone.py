@@ -20,7 +20,8 @@ What is different from the organizers' pipeline (gdnbench/model.py); the math is
   7. Big prefills run in slices of the batch (whole sequences, at most PREFILL_TOKENS tokens per slice): batch 64 x
      4096 tokens fits in memory, and with ~4096 tokens per slice the results passed between kernels mostly stay in the
      L2 cache (measured on Ada: 8 x 4096 prefill 15% faster than with 16384-token slices).
-  8. Decode attention is one Triton kernel pair (flash-decoding, see attn_decode): it reads each cached K/V row once,
+  8. The KV cache is int8 with one scale per token and head (half the bytes of fp16). Decode attention is one Triton
+     kernel pair (flash-decoding, see attn_decode): it reads each cached K/V row once,
      only up to the current position, and on sm_80+ prefill attention lets flash attention share k/v heads itself.
   9. Decode keeps the delta-rule state as a checkpoint plus a replay buffer of the last tokens' inputs (ReplaySSM,
      see gdn_replay_kernel): from batch REPLAY_MIN_B on, the state is read every step but written back only every
@@ -154,10 +155,23 @@ def int8_matmul_kernel(x_ptr, q_ptr, s_ptr, y_ptr, M, R, C: tl.constexpr, GROUP:
 # times 1 + weight) and the rotary embedding on their first RD channels, then go to fp16; q rows go to q_out
 # [B, NH, T, HD] (the layout attention reads), k and v rows go straight into the KV cache at their position.
 # This replaces ~20 small PyTorch ops per attention layer (norm, cat, transpose, casts, cache writes).
+# The KV cache is int8 with one fp32 scale per (token, kv head) row: scale = max|row| / 127, value = round(row / scale)
+# (per-token int8 KV as in KIVI, Liu et al., arXiv 2402.02750; measured on the dev set: top-1 99.53% vs 99.65% with
+# fp16). In prefill the same k and v also go, unrounded, to kt / vt for this prefill's own attention.
 # RoPE: out[d] = x[d] cos(f_d) - x[d + RD/2] sin(f_d) for d < RD/2, x[d] cos(f_d) + x[d - RD/2] sin(f_d) for
 # RD/2 <= d < RD, f_d = pos * inv_freq[d mod RD/2] (the same as rotate_half); the partner element is simply loaded again.
 @triton.jit
-def attn_prep_kernel(p_ptr, qw_ptr, kw_ptr, invf_ptr, pos_ptr, q_ptr, kc_ptr, vc_ptr, T, row0, cap, SP, eps,
+def _store_int8_row(c_ptr, s_ptr, y):
+    """Store a row as int8 values and one scale = max|y| / 127 (0 for an all-zero row)."""
+    sc = tl.max(tl.abs(y), axis=0) / 127.0
+    qv = tl.where(sc > 0, tl.floor(y / sc + 0.5), 0.0)
+    tl.store(c_ptr, tl.minimum(tl.maximum(qv, -127.0), 127.0).to(tl.int8))
+    tl.store(s_ptr, sc)
+
+
+@triton.jit
+def attn_prep_kernel(p_ptr, qw_ptr, kw_ptr, invf_ptr, pos_ptr, q_ptr, kc_ptr, vc_ptr, ks_ptr, vs_ptr, kt_ptr, vt_ptr,
+                     T, row0, cap, SP, eps,
                      NH: tl.constexpr, KH: tl.constexpr, HD: tl.constexpr, RD: tl.constexpr, DECODE: tl.constexpr):
     tok = tl.program_id(0)                                      # = b * T + t
     j = tl.program_id(1)                                        # q heads, then k heads, then v heads
@@ -188,11 +202,16 @@ def attn_prep_kernel(p_ptr, qw_ptr, kw_ptr, invf_ptr, pos_ptr, q_ptr, kc_ptr, vc
         if j < NH:
             tl.store(q_ptr + ((b * NH + j) * T + t).to(tl.int64) * HD + d, y.to(q_ptr.dtype.element_ty))
         else:
-            dst = kc_ptr + (((b + row0) * KH + j - NH).to(tl.int64) * cap + at) * HD + d
-            tl.store(dst, y.to(kc_ptr.dtype.element_ty))
-    else:                                                       # v: a plain copy into the cache
+            crow = ((b + row0) * KH + j - NH).to(tl.int64) * cap + at          # this row's place in the cache
+            _store_int8_row(kc_ptr + crow * HD + d, ks_ptr + crow, y)
+            if not DECODE:
+                tl.store(kt_ptr + ((b * KH + j - NH) * T + t).to(tl.int64) * HD + d, y.to(kt_ptr.dtype.element_ty))
+    else:                                                       # v: no norm, no RoPE
         v = tl.load(row + 2 * NH * HD + KH * HD + (j - NH - KH) * HD + d)
-        tl.store(vc_ptr + (((b + row0) * KH + j - NH - KH).to(tl.int64) * cap + at) * HD + d, v)
+        crow = ((b + row0) * KH + j - NH - KH).to(tl.int64) * cap + at
+        _store_int8_row(vc_ptr + crow * HD + d, vs_ptr + crow, v.to(tl.float32))
+        if not DECODE:
+            tl.store(vt_ptr + ((b * KH + j - NH - KH) * T + t).to(tl.int64) * HD + d, v)
 
 
 @triton.jit
@@ -223,7 +242,7 @@ def attn_gate_kernel(o_ptr, p_ptr, y_ptr, T, SP, NH: tl.constexpr, HD: tl.conste
     key=["BKH", "NSP"],
 )
 @triton.jit(do_not_specialize=["cap", "CH"])
-def attn_decode_kernel(q_ptr, k_ptr, v_ptr, pos_ptr, m_ptr, l_ptr, a_ptr, cap, CH, scale, BKH, NSP,
+def attn_decode_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, pos_ptr, m_ptr, l_ptr, a_ptr, cap, CH, scale, BKH, NSP,
                        G: tl.constexpr, GP: tl.constexpr, HD: tl.constexpr, BN: tl.constexpr):
     bk = tl.program_id(0)                                       # = sequence * KH + kv head
     sp = tl.program_id(1)                                       # which piece of the cache
@@ -242,14 +261,17 @@ def attn_decode_kernel(q_ptr, k_ptr, v_ptr, pos_ptr, m_ptr, l_ptr, a_ptr, cap, C
         n = n0 + tl.arange(0, BN)
         nm = n < end
         off = base + n[:, None].to(tl.int64) * HD + d[None, :]
-        k = tl.load(k_ptr + off, mask=nm[:, None], other=0.0)                  # [BN, HD]
-        s = tl.where(nm[None, :], tl.dot(q, tl.trans(k)), float("-inf"))      # [GP, BN] scores
+        srow = bk.to(tl.int64) * cap + n                                       # the rows' scales
+        k = tl.load(k_ptr + off, mask=nm[:, None], other=0).to(tl.float16)    # [BN, HD] int8 values, exact in fp16
+        ksc = tl.load(ks_ptr + srow, mask=nm, other=0.0)
+        s = tl.where(nm[None, :], tl.dot(q, tl.trans(k)) * ksc[None, :], float("-inf"))   # (q . k8) * scale_k
         m_new = tl.maximum(m, tl.max(s, axis=1))
         alpha = tl.exp(m - m_new)                                              # rescales what came before
         p = tl.exp(s - m_new[:, None])
         l = l * alpha + tl.sum(p, axis=1)
-        v = tl.load(v_ptr + off, mask=nm[:, None], other=0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+        v = tl.load(v_ptr + off, mask=nm[:, None], other=0).to(tl.float16)
+        vsc = tl.load(vs_ptr + srow, mask=nm, other=0.0)
+        acc = acc * alpha[:, None] + tl.dot((p * vsc[None, :]).to(tl.float16), v)  # sum_j p_j scale_vj v8_j
         m = m_new
     out = (bk * tl.num_programs(1) + sp) * G + gq                # only the G real rows (the rest is padding)
     tl.store(m_ptr + out, m, mask=gq < G)
@@ -274,8 +296,9 @@ def attn_merge_kernel(m_ptr, l_ptr, a_ptr, o_ptr, NSP, G: tl.constexpr, HD: tl.c
     tl.store(o_ptr + pid.to(tl.int64) * HD + d, o.to(o_ptr.dtype.element_ty))
 
 
-def attn_decode(q, K, V, pos, scale):
-    """q [B, NH, 1, HD] fp16, K/V caches [B, KH, cap, HD] fp16, pos [1] (valid positions 0..pos) -> [B, NH, 1, HD]."""
+def attn_decode(q, K, V, Ks, Vs, pos, scale):
+    """q [B, NH, 1, HD] fp16, K/V caches [B, KH, cap, HD] int8 with scales Ks/Vs [B, KH, cap] fp32, pos [1] (valid
+    positions 0..pos) -> [B, NH, 1, HD]."""
     B, KH, cap, HD = K.shape
     NH = q.shape[1]
     G = NH // KH
@@ -285,7 +308,7 @@ def attn_decode(q, K, V, pos, scale):
     m = torch.empty(B * KH * nsp * G, device=q.device, dtype=torch.float32)
     l = torch.empty_like(m)
     a = torch.empty(B * KH * nsp * G, HD, device=q.device, dtype=torch.float32)
-    attn_decode_kernel[(B * KH, nsp)](q, K, V, pos, m, l, a, cap, CH, scale, B * KH, nsp, G=G, GP=16, HD=HD)
+    attn_decode_kernel[(B * KH, nsp)](q, K, V, Ks, Vs, pos, m, l, a, cap, CH, scale, B * KH, nsp, G=G, GP=16, HD=HD)
     o = torch.empty(B, NH, 1, HD, device=q.device, dtype=q.dtype)
     attn_merge_kernel[(B * NH,)](m, l, a, o, nsp, G=G, HD=HD, SP=max(2, triton.next_power_of_2(nsp)), num_warps=4)
     return o
@@ -444,8 +467,12 @@ class DecodeState:
         self.ru = {i: torch.zeros(B, d.lin_heads, REPLAY, d.lin_dv, device=dev, dtype=FP16) for i in d.gdn_layers}
         self.rk = {i: torch.zeros(B, d.lin_heads, REPLAY, d.lin_dk, device=dev, dtype=FP16) for i in d.gdn_layers}
         self.rg = {i: torch.zeros(B, d.lin_heads, REPLAY, device=dev, dtype=torch.float32) for i in d.gdn_layers}
-        self.k = {i: torch.zeros(B, d.n_kv_heads, cap, d.head_dim, device=dev, dtype=FP16) for i in d.attn_layers}
-        self.v = {i: torch.zeros_like(self.k[i]) for i in d.attn_layers}    # zeros, not empty: weight 0 * NaN garbage = NaN
+        # int8 KV cache + one fp32 scale per (sequence, kv head, position). Zeros, not empty: never read past pos, and
+        # zeros keep any padded lane finite.
+        self.k = {i: torch.zeros(B, d.n_kv_heads, cap, d.head_dim, device=dev, dtype=torch.int8) for i in d.attn_layers}
+        self.v = {i: torch.zeros_like(self.k[i]) for i in d.attn_layers}
+        self.ks = {i: torch.zeros(B, d.n_kv_heads, cap, device=dev, dtype=torch.float32) for i in d.attn_layers}
+        self.vs = {i: torch.zeros_like(self.ks[i]) for i in d.attn_layers}
         self.warm = False                # has one eager step run? (compiles and autotunes the Triton kernels)
         self.graph = self.logits = None
 
@@ -531,17 +558,21 @@ class FastBackbone:
         B, T, _ = x.shape
         nh, kh, hd = d.n_heads, d.n_kv_heads, d.head_dim
         p = L["inp"](x)                                                     # [B, T, q|gate per head, k, v]
-        K, V = st.k[i], st.v[i]
+        K, V, Ks, Vs = st.k[i], st.v[i], st.ks[i], st.vs[i]
         r0 = 0 if decode else rows.start                                    # this slice's first sequence in the cache
         q = torch.empty(B, nh, T, hd, device=x.device, dtype=FP16)
-        # q/k norm + RoPE; q -> q, k and v -> the cache (at position st.pos in decode, 0..T-1 in prefill)
-        attn_prep_kernel[(B * T, nh + 2 * kh)](p, L["q_norm"], L["k_norm"], self.inv_freq, st.pos, q, K, V, T, r0,
-                                               st.cap, p.shape[-1], d.eps, NH=nh, KH=kh, HD=hd, RD=d.rotary_dim,
-                                               DECODE=decode, num_warps=2)
         if decode:
-            o = attn_decode(q, K, V, st.pos, hd ** -0.5)                                                    # [B,nh,1,hd]
+            k = v = q                                                       # (not used in decode)
+        else:                                                               # this prefill's own k, v, unrounded
+            k = torch.empty(B, kh, T, hd, device=x.device, dtype=FP16)
+            v = torch.empty_like(k)
+        # q/k norm + RoPE; q -> q, k and v -> the int8 cache (at position st.pos in decode, 0..T-1 in prefill)
+        attn_prep_kernel[(B * T, nh + 2 * kh)](p, L["q_norm"], L["k_norm"], self.inv_freq, st.pos, q, K, V, Ks, Vs,
+                                               k, v, T, r0, st.cap, p.shape[-1], d.eps, NH=nh, KH=kh, HD=hd,
+                                               RD=d.rotary_dim, DECODE=decode, num_warps=2)
+        if decode:
+            o = attn_decode(q, K, V, Ks, Vs, st.pos, hd ** -0.5)                                            # [B,nh,1,hd]
         else:
-            k, v = K[r0:r0 + B, :, :T], V[r0:r0 + B, :, :T]                 # views of the cache
             if TENSOR_CORES:   # sm_80+: flash attention shares each k/v head between its g query heads itself
                 o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=hd ** -0.5, enable_gqa=True)
             else:              # T4: enable_gqa would mean SDPA's slow "math" path, so repeat k/v per query head here
