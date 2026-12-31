@@ -26,6 +26,10 @@ What is different from the organizers' pipeline (gdnbench/model.py); the math is
   9. Decode keeps the delta-rule state as a checkpoint plus a replay buffer of the last tokens' inputs (ReplaySSM,
      see gdn_replay_kernel): from batch REPLAY_MIN_B on, the state is read every step but written back only every
      REPLAY tokens (measured on an L40S: decode 8% faster at batch 32 and 64).
+ 10. Batch-1 decode reads the next weights into L2 on a second stream while the small kernels between two matvecs
+     run (memory is idle then), so the next matvec finds them in L2 (see l2_prefetch). Measured on an L40S: decode
+     batch 1 10% faster. The read-ahead kernel is kept small (SMS // 4 programs): with one program per SM it slowed
+     the small kernels it ran beside by as much as it saved.
 """
 import torch
 import torch.nn.functional as F
@@ -42,6 +46,10 @@ REPLAY = 16                     # decode: the delta-rule state is written back o
 REPLAY_MIN_B = 8                # ... from this batch size on (batch 1 measured 1% slower with it: the state is tiny there)
 TENSOR_CORES = torch.cuda.get_device_capability()[0] >= 8   # Triton's tl.dot uses tensor cores from Ampere (sm_80) on
 SMS = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count   # read only, to size grids
+PREFETCH_MAX_B = 8              # decode below this batch: the next weights are read into L2 early (see l2_prefetch)
+PF_MB = (6.0, 3.0, 4.0)         # MB read ahead in the 3 gaps of a layer (after inp, after out, after down), see _pf_plan
+PF_PROGS = max(8, SMS // 4)     # programs of the read-ahead kernel: few, so it does not crowd the small kernels beside it
+PF_WHERE = ("inp", "out", "down")   # the gaps used (measured on an L40S: all 3, with these sizes, was the fastest)
 
 
 # ---------------------------------------------------------------- fused kernels between the matmuls
@@ -389,6 +397,38 @@ def gdn_replay(qkv, a, b, A_log, dt_bias, s0, ru, rk, rg, nbuf):
     return o
 
 
+# ---------------------------------------------------------------- reading weights into L2 ahead of use (batch-1 decode)
+# A batch-1 decode step is a chain of matvecs (they read 750 MB of 8-bit weights, at the memory's speed) with small
+# kernels in between (norms, conv, the delta rule, attention on one token) that hardly touch memory. While those run,
+# memory sits idle. So right after a matvec starts, a second stream reads the next weights into L2 (the values are
+# only summed into a dummy, so the loads stay), and the next matvec finds them there. Both streams are recorded in
+# the same CUDA graph and joined at the end of the step. Reads only: the results cannot change.
+@triton.jit
+def l2_prefetch_kernel(a_ptr, na, b_ptr, nb, c_ptr, nc, sink_ptr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0) * BLOCK
+    acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for off in range(pid * BLOCK, na, step):
+        o = off + tl.arange(0, BLOCK)
+        acc += tl.load(a_ptr + o, mask=o < na, other=0, eviction_policy="evict_last")
+    for off in range(pid * BLOCK, nb, step):
+        o = off + tl.arange(0, BLOCK)
+        acc += tl.load(b_ptr + o, mask=o < nb, other=0, eviction_policy="evict_last")
+    for off in range(pid * BLOCK, nc, step):
+        o = off + tl.arange(0, BLOCK)
+        acc += tl.load(c_ptr + o, mask=o < nc, other=0, eviction_policy="evict_last")
+    tl.store(sink_ptr + pid, tl.sum(acc, axis=0))
+
+
+def l2_prefetch(stream, sink, parts):
+    """Read up to 3 int32 views (pieces of weights) into L2 on `stream`, after what the current stream has queued."""
+    parts = list(parts) + [parts[0][:0]] * (3 - len(parts))
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        l2_prefetch_kernel[(PF_PROGS,)](parts[0], parts[0].numel(), parts[1], parts[1].numel(), parts[2], parts[2].numel(),
+                                   sink, BLOCK=4096, num_warps=4)
+
+
 class Linear:
     """y = x W^T. Keeps W in fp16 (for matmuls) and in 8 bits (for a few vectors at a time, see point 5 at the top).
     8 bits: every 32 neighbouring weights share one scale = their biggest absolute value / 127, and each weight is stored
@@ -404,6 +444,8 @@ class Linear:
             s = (w.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-30).to(torch.bfloat16)      # biggest weight -> +-127
             self.s[i:i + 16384] = s[..., 0]
             self.q[i:i + 16384] = (w / s.float()).round().clamp(-127, 127).to(torch.int8).view(-1, C)
+        self.q32 = self.q.view(torch.int32).view(-1)            # the same bytes as int32 words (for l2_prefetch)
+        self.s32 = self.s.view(torch.int32).view(-1)
 
     def __call__(self, x, partial=False, glu=False):
         """partial=True: the caller (add_rmsnorm) can take a split matmul's partial sums, [S, ..., R] fp32.
@@ -515,8 +557,26 @@ class FastBackbone:
                          q_norm=1.0 + full(q + "q_norm.weight"), k_norm=1.0 + full(q + "k_norm.weight"))
             self.layers.append(L)
         self.gdn_split = [d.conv_dim, d.lin_heads * d.lin_dv, d.lin_heads, d.lin_heads]
+        self._pf_plan()
         self.inv_freq = 1.0 / (d.rope_theta ** (torch.arange(0, d.rotary_dim, 2, dtype=torch.float,
                                                              device=self.dev) / d.rotary_dim))
+
+    def _pf_plan(self):
+        """What each gap of a layer reads ahead (PF_MB): after `inp` the out projection and the start of gate_up,
+        after `out` more of gate_up, after `down` the start of the next layer's inp (the head after the last layer)."""
+        self.pf_stream = torch.cuda.Stream(device=self.dev)
+        self.pf_sink = torch.zeros(SMS, dtype=torch.int32, device=self.dev)
+        w = [int(mb * 2**20) // 4 for mb in PF_MB]                           # int32 words
+        nxt = [L["inp"] for L in self.layers[1:]] + [self.head]
+        for L, N in zip(self.layers, nxt):
+            gu = L["gate_up"]
+            L["pf"] = {"inp": (L["out"].q32, L["out"].s32, gu.q32[:w[0]]),
+                       "out": (gu.q32[w[0]:w[0] + w[1]], gu.s32),
+                       "down": (N.q32[:w[2]],)}
+
+    def _pf(self, L, where, decode, B):
+        if decode and B < PREFETCH_MAX_B and where in PF_WHERE:
+            l2_prefetch(self.pf_stream, self.pf_sink, L["pf"][where])
 
     # ------------------------------------------------------------ the model (shared by prefill and decode)
     def _forward(self, ids, st, rows, decode):
@@ -528,17 +588,23 @@ class FastBackbone:
         for i, L in enumerate(self.layers):
             y = add_rmsnorm(h, x, L["in_norm"], d.eps)
             x = (self._gdn if L["gdn"] else self._attn)(i, L, y, st, rows, decode)
+            self._pf(L, "out", decode, ids.shape[0])
             y = add_rmsnorm(h, x, L["post_norm"], d.eps)
             x = L["down"](L["gate_up"](y), partial=True, glu=True)          # silu(gate) * up happens in there
+            self._pf(L, "down", decode, ids.shape[0])
         if T > 1:
             h, x = h[:, -1:].contiguous(), x[..., -1:, :].contiguous()      # only the last position needs logits
-        return self.head(add_rmsnorm(h, x, self.final_norm, d.eps)[:, 0])
+        logits = self.head(add_rmsnorm(h, x, self.final_norm, d.eps)[:, 0])
+        if decode and ids.shape[0] < PREFETCH_MAX_B:
+            torch.cuda.current_stream().wait_stream(self.pf_stream)          # join the read-ahead stream
+        return logits
 
     def _gdn(self, i, L, x, st, rows, decode):
         d, s = self.d, self.s
         B, T, _ = x.shape
         # qkv, z, b, a are column slices (views) of one matmul output: the kernels read them in place, no copies
         qkv, z, b, a = L["inp"](x).split(self.gdn_split, dim=-1)
+        self._pf(L, "inp", decode, B)
         if decode:
             qkv = s.conv1d_decode(qkv[:, 0], st.conv[i], L["conv_w"])
             if B >= REPLAY_MIN_B:     # big batch: the state's traffic matters, write it back only every REPLAY steps
@@ -558,6 +624,7 @@ class FastBackbone:
         B, T, _ = x.shape
         nh, kh, hd = d.n_heads, d.n_kv_heads, d.head_dim
         p = L["inp"](x)                                                     # [B, T, q|gate per head, k, v]
+        self._pf(L, "inp", decode, B)
         K, V, Ks, Vs = st.k[i], st.v[i], st.ks[i], st.vs[i]
         r0 = 0 if decode else rows.start                                    # this slice's first sequence in the cache
         q = torch.empty(B, nh, T, hd, device=x.device, dtype=FP16)
